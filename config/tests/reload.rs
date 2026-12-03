@@ -682,7 +682,9 @@ mod toml_file {
             .start_watching(Duration::from_millis(10))
             .expect("a file source is watchable");
 
-        fs::write(&path, "[http]\nport = broken\n").unwrap();
+        let broken = path.with_file_name("broken.toml");
+        fs::write(&broken, "[http]\nport = broken\n").unwrap();
+        fs::rename(&broken, &path).unwrap();
         let deadline = std::time::Instant::now() + TIMEOUT;
         while reload.last_error().is_none() {
             assert!(
@@ -693,9 +695,11 @@ mod toml_file {
         }
         assert_eq!(reload.config().get::<u16>("http.port").unwrap(), 8080);
 
-        fs::write(&path, "[http]\nport = 9090\n").unwrap();
+        let recovered = path.with_file_name("recovered.toml");
+        fs::write(&recovered, "[http]\nport = 9090\n").unwrap();
+        fs::rename(&recovered, &path).unwrap();
         let deadline = std::time::Instant::now() + TIMEOUT;
-        while reload.config().get::<u16>("http.port").unwrap() != 9090 {
+        while reload.config().get::<u16>("http.port").ok() != Some(9090) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the watcher did not recover"

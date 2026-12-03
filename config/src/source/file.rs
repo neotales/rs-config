@@ -1,6 +1,6 @@
 //! Shared path and text handling for the file-format sources.
 
-use std::{io, path::Path};
+use std::path::Path;
 
 use crate::SourceError;
 
@@ -21,7 +21,7 @@ use crate::SourceError;
 pub(crate) fn read_bytes(path: &Path, optional: bool) -> Result<Option<Vec<u8>>, SourceError> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if optional && error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) if optional && crate::reload::is_true_not_found(path, &error) => Ok(None),
         Err(_) => Err(SourceError::unavailable()),
     }
 }
