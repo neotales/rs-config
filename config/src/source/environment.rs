@@ -270,15 +270,17 @@ impl Source for Environment {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
-
-    use super::{Environment, pairs_from_os};
-    use crate::{Source, SourceErrorKind};
+    use super::Environment;
+    use crate::Source;
 
     #[cfg(unix)]
     #[test]
     fn a_non_unicode_process_pair_is_invalid_without_echoing_it() {
+        use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
+
+        use super::pairs_from_os;
+        use crate::SourceErrorKind;
 
         let bad = OsString::from_vec(b"fixture-secret-\xff".to_vec());
         let error = pairs_from_os([(bad.clone(), OsString::from("value"))])

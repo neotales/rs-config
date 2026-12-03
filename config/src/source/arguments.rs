@@ -190,7 +190,7 @@ mod tests {
     use std::ffi::OsString;
 
     use super::Arguments;
-    use crate::{Source, SourceErrorKind, Value};
+    use crate::{Source, Value};
 
     #[test]
     fn bare_switches_are_booleans_and_valued_switches_stay_strings() {
@@ -210,6 +210,8 @@ mod tests {
     #[test]
     fn a_non_unicode_token_is_invalid_without_echoing_it() {
         use std::os::unix::ffi::OsStringExt;
+
+        use crate::SourceErrorKind;
 
         let bad = OsString::from_vec(b"fixture-secret-\xff".to_vec());
         let error = Arguments::new([bad])
