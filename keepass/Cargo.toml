@@ -30,7 +30,7 @@ neotales-config = { version = "0.0.0-alpha.0", path = "../config", default-featu
 # Published from rs-keepass. The local checkout was released as this version;
 # the public API used here is `KdbxFile`, `KdbxCredentials`, `KdbxReadLimits`,
 # `KdbxUuid`, and the document model.
-neotales-keepass = "0.0.0-alpha.1"
+neotales-keepass = "0.0.0-alpha.3"
 
 [dev-dependencies]
 # The benchmark harness; see the core crate's manifest for why the default

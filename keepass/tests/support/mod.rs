@@ -80,12 +80,11 @@ impl Fixture {
     }
 }
 
-/// A vault with one entry that omits every standard field and one that stores each standard field
-/// as an explicitly empty `<String>`.
+/// A vault with one entry that omits non-Title standard fields and one that stores each standard
+/// field as an explicitly empty `<String>`.
 ///
-/// Both are real KDBX files written by the published codec. The absent entry still has a `<Name>`
-/// element (`"standard-absent"`), so a `Title` mapping proves the provider does not fall back to
-/// the entry's name.
+/// Both are real KDBX files written by the published codec (`neotales-keepass` writes `Title`
+/// from `Entry::title` on save while omitting absent `UserName`, `Password`, `URL`, and `Notes`).
 pub(crate) struct PresenceFixture {
     directory: TempDir,
     vault: PathBuf,
@@ -157,8 +156,8 @@ fn save_database(path: &Path, database: &KeePassDatabase) {
 fn presence_database() -> KeePassDatabase {
     let mut database = KeePassDatabase::default();
 
-    // The entry's `<Name>` is non-empty, but there is no `Title` field. The provider must not
-    // return `"standard-absent"` for a `Title` mapping.
+    // Only `Entry::title` is non-empty; the codec omits absent `UserName`, `Password`, `URL`, and
+    // `Notes` `<String>` elements on save.
     let mut absent = Entry::new("standard-absent");
     absent.id = ENTRY_ABSENT;
     absent.set_field(text_field("probe", "absent", false));

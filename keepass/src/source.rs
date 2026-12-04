@@ -408,9 +408,8 @@ fn map_failure(kind: KdbxFailureKind) -> SourceError {
 /// Presence is exactly [`Entry::field`]: the codec keeps every KDBX `<String>` element in the
 /// ordered field list, including the conventional `Title`, `UserName`, `Password`, `URL`, and
 /// `Notes` elements.
-/// An absent field is rejected rather than read from an [`Entry`] property, because the published
-/// codec does not preserve presence for a property: a missing `<Name>` becomes `"Entry"`, and the
-/// other properties are mirrored from this same list. An explicitly empty field is present and
+/// An absent field is rejected rather than read from an [`Entry`] property; in-memory `Entry`
+/// properties are never read directly by this provider. An explicitly empty field is present and
 /// therefore yields an empty string.
 fn field_text(entry: &Entry, name: &str) -> Result<String, SourceError> {
     let field = entry.field(name).ok_or_else(SourceError::invalid)?;

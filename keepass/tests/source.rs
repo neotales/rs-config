@@ -106,11 +106,19 @@ fn standard_fields_are_read_from_the_ordered_field_list() {
 fn an_absent_standard_field_is_rejected_not_filled_from_a_codec_property() {
     let fixture = PresenceFixture::new();
 
-    // The absent entry has `<Name>standard-absent</Name>` and no standard `<String>` elements.
-    // A fallback would return that name for Title or empty strings for the other four.
-    for field in STANDARD_FIELDS {
+    // The absent entry has empty codec properties (`username`, `password`, `url`, `notes`) and
+    // no `<String>` elements for them; `Title` is serialized by `neotales-keepass` into `<String>`.
+    for field in ["UserName", "Password", "URL", "Notes"] {
         invalid(&fixture.provider(ENTRY_ABSENT, field));
     }
+    let config = Builder::new()
+        .source("vault", fixture.provider(ENTRY_ABSENT, "Title"))
+        .build()
+        .expect("Title is emitted by KDBX serialization");
+    assert_eq!(
+        config.get::<String>("probe.value").expect("mapped"),
+        "standard-absent"
+    );
 }
 
 #[test]
