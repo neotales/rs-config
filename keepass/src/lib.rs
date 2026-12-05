@@ -35,9 +35,12 @@
 //!   path, and an unsupported delimiter all reject the source. A rejected source never contributes a
 //!   partial tree.
 //! - In tree mode (used by [`KeePassBuilderExt::with_keepass`], [`KeePassBuilderExt::with_keepass_options`]
-//!   with no explicit mappings, or [`KeePassFile::tree`]), groups become nested maps, each entry's
-//!   `Password` field maps to `<group>.<title>`, and every field on that entry maps to
-//!   `<group>.<title>#<field>`. Duplicate titles, group/entry name collisions, and entries without
+//!   with no explicit mappings, or [`KeePassFile::tree`]), groups become nested maps and each
+//!   entry's `Password` field maps to `<group>.<title>`. Entry `#<field>` keys are omitted by
+//!   default; enable them with [`KeePassOptions::include_fields`] (`true` for all fields) or
+//!   [`KeePassOptions::allowed_fields`] (allowlist of exact field keys). Use
+//!   [`KeePassOptions::include_paths`] to include only entries matching at least one group or
+//!   entry path prefix. Duplicate titles, group/entry name collisions, and included entries without
 //!   a `Title` field reject the source. The recycle bin is skipped unless
 //!   [`KeePassOptions::include_recycle_bin`] is `true`.
 //! - A field value becomes [`neotales_config::Value::String`]. A field key is matched exactly and
@@ -107,19 +110,20 @@
 //!     .with_keepass("secrets/application.kdbx", "from-the-caller")
 //!     .build()?;
 //! let _password = config.get::<String>("database.primary")?;
-//! let _user = config.get::<String>("database.primary#UserName")?;
 //!
-//! let optional_vault = Builder::new()
+//! let filtered_vault = Builder::new()
 //!     .with_keepass_options(
 //!         "secrets/local.kdbx",
 //!         KeePassOptions {
 //!             password: Some("from-the-caller".into()),
+//!             allowed_fields: vec!["UserName".into()],
+//!             include_paths: vec!["database".into()],
 //!             optional: true,
 //!             ..KeePassOptions::default()
 //!         },
 //!     )
 //!     .build()?;
-//! # let _ = optional_vault;
+//! # let _user = filtered_vault.get::<String>("database.primary#UserName")?;
 //! # Ok(())
 //! # }
 //! ```

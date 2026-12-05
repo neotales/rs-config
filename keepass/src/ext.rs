@@ -9,13 +9,17 @@ use crate::{CredentialFactory, KeePassFile, Mapping};
 ///
 /// Use struct literal syntax with `..KeePassOptions::default()` or the chainable helper methods.
 /// When [`Self::mappings`] is empty, the vault is mapped by group and entry title: each entry's
-/// `Password` field maps to `<group>.<title>` and every field maps to `<group>.<title>#<field>`.
-/// When [`Self::mappings`] is non-empty, only those explicit UUID-to-path mappings are loaded.
+/// `Password` field maps to `<group>.<title>`. Entry `#<field>` keys are omitted unless
+/// [`Self::include_fields`] is `true` or [`Self::allowed_fields`] is non-empty.
 ///
 /// # Secrets
 ///
-/// [`fmt::Debug`] never prints the password, key-file path, root group, mappings, or credential
-/// factory.
+/// [`fmt::Debug`] never prints the password, key-file path, root group, filters, mappings, or
+/// credential factory.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "public options struct exposes independent boolean configuration flags"
+)]
 pub struct KeePassOptions {
     /// Registered source name in [`Builder`]. Defaults to `"keepass"`.
     pub name: String,
@@ -32,7 +36,8 @@ pub struct KeePassOptions {
     pub mappings: Vec<Mapping>,
     /// Subgroup path to treat as the configuration root in tree mode.
     pub root_group: Option<String>,
-    /// Path delimiter for explicit [`Mapping`] paths and [`Self::root_group`]. Defaults to `.`.
+    /// Path delimiter for explicit [`Mapping`] paths, [`Self::root_group`], and
+    /// [`Self::include_paths`]. Defaults to `.`.
     pub delimiter: char,
     /// Whether an absent vault file produces an empty source instead of an error.
     pub optional: bool,
@@ -40,6 +45,14 @@ pub struct KeePassOptions {
     pub reload_on_change: bool,
     /// Whether the vault's recycle bin group is included in tree mode. Defaults to `false`.
     pub include_recycle_bin: bool,
+    /// Whether all entry fields are exposed as `<title>#<field>` keys in tree mode. Defaults to
+    /// `false`.
+    pub include_fields: bool,
+    /// Allowlist of exact entry field keys to expose as `<title>#<field>` in tree mode.
+    pub allowed_fields: Vec<String>,
+    /// Group or entry path prefixes to include in tree mode. Empty includes everything under the
+    /// selected root.
+    pub include_paths: Vec<String>,
 }
 
 impl Default for KeePassOptions {
@@ -56,13 +69,17 @@ impl Default for KeePassOptions {
             optional: false,
             reload_on_change: true,
             include_recycle_bin: false,
+            include_fields: false,
+            allowed_fields: Vec::new(),
+            include_paths: Vec::new(),
         }
     }
 }
 
 #[allow(
     clippy::missing_fields_in_debug,
-    reason = "password, key_file, root_group, mappings, and credentials are sensitive and omitted"
+    reason = "password, key_file, root_group, filters, mappings, and credentials are sensitive \
+              and omitted"
 )]
 impl fmt::Debug for KeePassOptions {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -79,6 +96,9 @@ impl fmt::Debug for KeePassOptions {
             .field("optional", &self.optional)
             .field("reload_on_change", &self.reload_on_change)
             .field("include_recycle_bin", &self.include_recycle_bin)
+            .field("include_fields", &self.include_fields)
+            .field("allowed_fields", &self.allowed_fields.len())
+            .field("include_paths", &self.include_paths.len())
             .finish_non_exhaustive()
     }
 }
@@ -185,6 +205,48 @@ impl KeePassOptions {
         self.include_recycle_bin = include;
         self
     }
+
+    /// Controls whether all entry fields are exposed as `<title>#<field>` keys in tree mode.
+    #[must_use]
+    pub const fn with_include_fields(mut self, include: bool) -> Self {
+        self.include_fields = include;
+        self
+    }
+
+    /// Adds one exact entry field key to expose as `<title>#<field>` in tree mode.
+    #[must_use]
+    pub fn with_allowed_field(mut self, field: impl Into<String>) -> Self {
+        self.allowed_fields.push(field.into());
+        self
+    }
+
+    /// Adds exact entry field keys to expose as `<title>#<field>` in tree mode.
+    #[must_use]
+    pub fn with_allowed_fields(
+        mut self,
+        fields: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.allowed_fields
+            .extend(fields.into_iter().map(Into::into));
+        self
+    }
+
+    /// Adds a group or entry path prefix to include in tree mode.
+    #[must_use]
+    pub fn with_include_path(mut self, path: impl Into<String>) -> Self {
+        self.include_paths.push(path.into());
+        self
+    }
+
+    /// Adds group or entry path prefixes to include in tree mode.
+    #[must_use]
+    pub fn with_include_paths(
+        mut self,
+        paths: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.include_paths.extend(paths.into_iter().map(Into::into));
+        self
+    }
 }
 
 /// Extends [`Builder`] with ergonomic KeePass KDBX registration methods.
@@ -192,7 +254,7 @@ pub trait KeePassBuilderExt: Sized {
     /// Registers a KeePass vault opened with `password` under source name `"keepass"`.
     ///
     /// The vault is mapped by group and entry title: each entry's `Password` field maps to
-    /// `<group>.<title>` and every field maps to `<group>.<title>#<field>`.
+    /// `<group>.<title>`. Entry `#<field>` keys are omitted by default.
     #[must_use]
     fn with_keepass(self, path: impl Into<PathBuf>, password: impl Into<String>) -> Self;
 
@@ -219,6 +281,9 @@ impl KeePassBuilderExt for Builder {
             optional,
             reload_on_change,
             include_recycle_bin,
+            include_fields,
+            allowed_fields,
+            include_paths,
         } = options;
 
         let mut source = if let Some(factory) = credentials {
@@ -238,7 +303,12 @@ impl KeePassBuilderExt for Builder {
         .reload_on_change(reload_on_change);
 
         if mappings.is_empty() {
-            source = source.tree().include_recycle_bin(include_recycle_bin);
+            source = source
+                .tree()
+                .include_recycle_bin(include_recycle_bin)
+                .include_fields(include_fields)
+                .allow_fields(allowed_fields)
+                .include_paths(include_paths);
             if let Some(group) = root_group {
                 source = source.root_group(group);
             }

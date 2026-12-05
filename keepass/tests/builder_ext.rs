@@ -82,7 +82,7 @@ fn tree_database() -> (KeePassDatabase, KdbxUuid) {
 }
 
 #[test]
-fn with_keepass_maps_groups_titles_and_fields() {
+fn with_keepass_maps_passwords_only_by_default() {
     let dir = TempDir::new().expect("tempdir");
     let vault = dir.path().join("tree.kdbx");
     let (db, _) = tree_database();
@@ -99,50 +99,217 @@ fn with_keepass_maps_groups_titles_and_fields() {
 
     assert_eq!(config.get::<String>("api_key").unwrap(), "root-secret");
     assert_eq!(
-        config.get::<String>("api_key#URL").unwrap(),
-        "https://api.example"
-    );
-    assert_eq!(
         config.get::<String>("group.child-group.title").unwrap(),
         "nested-secret"
     );
+
+    // Extra `#<field>` keys are disabled by default unless opted into via KeePassOptions.
+    for hidden in [
+        "api_key#URL",
+        "api_key#Title",
+        "api_key#Password",
+        "group.child-group.title#Password",
+        "group.child-group.title#UserName",
+        "group.child-group.title#field",
+        "group.child-group.title#Title",
+        "group.child-group.metadata_only",
+        "group.child-group.metadata_only#endpoint",
+    ] {
+        assert!(
+            !config.has(hidden).unwrap(),
+            "{hidden} must be hidden by default"
+        );
+    }
+
+    // Recycle Bin is excluded by default.
+    assert!(!config.has("Recycle Bin.trashed").unwrap());
+    assert_eq!(config.origin("group.child-group.title").unwrap(), "keepass");
+}
+
+#[test]
+fn with_keepass_options_can_enable_all_fields_or_allowlist_fields() {
+    let dir = TempDir::new().expect("tempdir");
+    let vault = dir.path().join("tree.kdbx");
+    let (db, _) = tree_database();
+    save_vault(
+        &vault,
+        &db,
+        KdbxCredentials::password(MASTER_PASSWORD).unwrap(),
+    );
+
+    let all_fields = Builder::new()
+        .with_keepass_options(
+            &vault,
+            KeePassOptions {
+                password: Some(MASTER_PASSWORD.into()),
+                include_fields: true,
+                ..KeePassOptions::default()
+            },
+        )
+        .build()
+        .expect("all fields load");
+
     assert_eq!(
-        config
+        all_fields.get::<String>("api_key#URL").unwrap(),
+        "https://api.example"
+    );
+    assert_eq!(
+        all_fields
             .get::<String>("group.child-group.title#Password")
             .unwrap(),
         "nested-secret"
     );
     assert_eq!(
-        config
+        all_fields
             .get::<String>("group.child-group.title#UserName")
             .unwrap(),
         "svc-user"
     );
     assert_eq!(
-        config
+        all_fields
             .get::<String>("group.child-group.title#field")
             .unwrap(),
         "custom-value"
     );
     assert_eq!(
-        config
+        all_fields
             .get::<String>("group.child-group.title#Title")
             .unwrap(),
         "title"
     );
-
-    // Entry without a Password field exposes its #fields without a scalar at the title key.
-    assert!(!config.has("group.child-group.metadata_only").unwrap());
+    assert!(!all_fields.has("group.child-group.metadata_only").unwrap());
     assert_eq!(
-        config
+        all_fields
             .get::<String>("group.child-group.metadata_only#endpoint")
             .unwrap(),
         "https://db.internal"
     );
 
-    // Recycle Bin is excluded by default.
-    assert!(!config.has("Recycle Bin.trashed").unwrap());
-    assert_eq!(config.origin("group.child-group.title").unwrap(), "keepass");
+    let allowlisted = Builder::new()
+        .with_keepass_options(
+            &vault,
+            KeePassOptions::password(MASTER_PASSWORD)
+                .with_allowed_field("UserName")
+                .with_allowed_field("field"),
+        )
+        .build()
+        .expect("allowlisted fields load");
+
+    assert_eq!(
+        allowlisted
+            .get::<String>("group.child-group.title")
+            .unwrap(),
+        "nested-secret"
+    );
+    assert_eq!(
+        allowlisted
+            .get::<String>("group.child-group.title#UserName")
+            .unwrap(),
+        "svc-user"
+    );
+    assert_eq!(
+        allowlisted
+            .get::<String>("group.child-group.title#field")
+            .unwrap(),
+        "custom-value"
+    );
+    assert!(!allowlisted.has("group.child-group.title#Password").unwrap());
+    assert!(!allowlisted.has("group.child-group.title#Title").unwrap());
+    assert!(!allowlisted.has("api_key#URL").unwrap());
+}
+
+#[test]
+fn with_keepass_options_filters_by_prefix_and_exact_paths() {
+    let dir = TempDir::new().expect("tempdir");
+    let vault = dir.path().join("tree.kdbx");
+    let (mut db, _) = tree_database();
+
+    // Add a duplicate title in an excluded group; filtering must ignore that subtree cleanly.
+    let mut ignored = Group::new("ignored");
+    ignored.add_entry(entry_with_title("dup", Some("one")));
+    ignored.add_entry(entry_with_title("dup", Some("two")));
+    db.root.add_group(ignored);
+
+    save_vault(
+        &vault,
+        &db,
+        KdbxCredentials::password(MASTER_PASSWORD).unwrap(),
+    );
+
+    let by_group_and_entry = Builder::new()
+        .with_keepass_options(
+            &vault,
+            KeePassOptions::password(MASTER_PASSWORD)
+                .with_include_path("group.child-group")
+                .with_include_path("api_key"),
+        )
+        .build()
+        .expect("filtered vault loads");
+
+    assert_eq!(
+        by_group_and_entry.get::<String>("api_key").unwrap(),
+        "root-secret"
+    );
+    assert_eq!(
+        by_group_and_entry
+            .get::<String>("group.child-group.title")
+            .unwrap(),
+        "nested-secret"
+    );
+    assert!(!by_group_and_entry.has("ignored").unwrap());
+
+    let exact_entry = Builder::new()
+        .with_keepass_options(
+            &vault,
+            KeePassOptions {
+                password: Some(MASTER_PASSWORD.into()),
+                include_paths: vec!["group.child-group.title".into()],
+                allowed_fields: vec!["UserName".into()],
+                ..KeePassOptions::default()
+            },
+        )
+        .build()
+        .expect("exact entry filter loads");
+
+    assert_eq!(
+        exact_entry
+            .get::<String>("group.child-group.title")
+            .unwrap(),
+        "nested-secret"
+    );
+    assert_eq!(
+        exact_entry
+            .get::<String>("group.child-group.title#UserName")
+            .unwrap(),
+        "svc-user"
+    );
+    assert!(!exact_entry.has("api_key").unwrap());
+
+    let no_matches = Builder::new()
+        .with_keepass_options(
+            &vault,
+            KeePassOptions::password(MASTER_PASSWORD).with_include_path("nonexistent.branch"),
+        )
+        .build()
+        .expect("non-matching prefix yields empty tree");
+    assert!(no_matches.value().unwrap().as_map().unwrap().is_empty());
+
+    let combined_root_and_prefix = Builder::new()
+        .with_keepass_options(
+            &vault,
+            KeePassOptions::password(MASTER_PASSWORD)
+                .with_root_group("group")
+                .with_include_path("child-group.title"),
+        )
+        .build()
+        .expect("root_group plus relative include_path loads");
+    assert_eq!(
+        combined_root_and_prefix
+            .get::<String>("child-group.title")
+            .unwrap(),
+        "nested-secret"
+    );
+    assert!(!combined_root_and_prefix.has("api_key").unwrap());
 }
 
 #[test]
@@ -164,6 +331,7 @@ fn with_keepass_options_supports_struct_literal_and_optional_and_root_group() {
                 password: Some(MASTER_PASSWORD.into()),
                 root_group: Some("group.child-group".into()),
                 include_recycle_bin: false,
+                include_fields: true,
                 ..KeePassOptions::default()
             },
         )
@@ -323,6 +491,30 @@ fn missing_or_wrong_credentials_and_bad_root_group_fail_closed() {
         .build()
         .expect_err("empty root_group segment");
     assert_eq!(empty_segment.source_kind(), Some(SourceErrorKind::Invalid));
+
+    let bad_include_path = Builder::new()
+        .with_keepass_options(
+            &vault,
+            KeePassOptions::password(MASTER_PASSWORD).with_include_path("group..child"),
+        )
+        .build()
+        .expect_err("empty include_path segment");
+    assert_eq!(
+        bad_include_path.source_kind(),
+        Some(SourceErrorKind::Invalid)
+    );
+
+    let empty_allowed_field = Builder::new()
+        .with_keepass_options(
+            &vault,
+            KeePassOptions::password(MASTER_PASSWORD).with_allowed_field(""),
+        )
+        .build()
+        .expect_err("empty allowed_field");
+    assert_eq!(
+        empty_allowed_field.source_kind(),
+        Some(SourceErrorKind::Invalid)
+    );
 }
 
 #[test]
@@ -389,6 +581,8 @@ fn debug_on_keepass_options_redacts_secrets_and_paths() {
     let options = KeePassOptions::password("super-secret-SENTINEL")
         .with_key_file("/secret/path/vault.key")
         .with_root_group("secret-group")
+        .with_allowed_field("secret-allowed-field")
+        .with_include_path("secret-include-prefix")
         .with_mapping(Mapping::new(ENTRY_A, "secret-field", "secret.path"));
 
     let debug = format!("{options:?}");
@@ -396,6 +590,8 @@ fn debug_on_keepass_options_redacts_secrets_and_paths() {
         "super-secret-SENTINEL",
         "/secret/path/vault.key",
         "secret-group",
+        "secret-allowed-field",
+        "secret-include-prefix",
         "secret-field",
         "secret.path",
     ] {

@@ -2,6 +2,8 @@
 
 Merge ordered configuration sources into one immutable, typed snapshot.
 
+By [x0craft](https://github.com/x0craft).
+
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-config)
 
 <!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->

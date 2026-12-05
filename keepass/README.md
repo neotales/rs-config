@@ -1,7 +1,9 @@
 # neotales-config-keepass
 
-KeePass KDBX configuration source for `neotales-config` with one-call tree mapping or explicit UUID
-mappings.
+KeePass KDBX configuration source for `neotales-config` with one-call tree mapping, prefix
+filtering, or explicit UUID mappings.
+
+By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-config)
 
@@ -26,7 +28,7 @@ cargo add neotales-config-keepass@0.0.0-alpha.0 --features reload
 
 **Load a vault with one call.** `KeePassBuilderExt::with_keepass` extends
 `neotales_config::Builder` and maps groups into nested maps. Each entry's `Password` field maps to
-`<group>.<child-group>.<title>`, and every field maps to `<group>.<child-group>.<title>#<field>`.
+`<group>.<child-group>.<title>`. Entry `#<field>` keys stay disabled by default.
 
 ```rust,no_run
 use neotales_config::Builder;
@@ -38,12 +40,12 @@ let config = Builder::new()
     .expect("vault loads");
 
 let password = config.get::<String>("database.primary").unwrap();
-let username = config.get::<String>("database.primary#UserName").unwrap();
-assert!(!password.is_empty() && !username.is_empty());
+assert!(!password.is_empty());
 ```
 
-**Configure vault options.** `with_keepass_options` accepts `KeePassOptions` for key files, a
-custom source name, `root_group` scoping, `optional`, `reload_on_change`, and read limits.
+**Filter paths and opt into fields.** `with_keepass_options` accepts `KeePassOptions` to include
+specific entry or group paths via `include_paths`, expose fields via `allowed_fields` or
+`include_fields`, or configure key files, `root_group`, `optional`, and `reload_on_change`.
 
 ```rust,no_run
 use neotales_config::Builder;
@@ -56,7 +58,9 @@ let config = Builder::new()
             name: "vault".into(),
             password: Some("from-the-caller".into()),
             key_file: Some("secrets/local.key".into()),
-            root_group: Some("prod.services".into()),
+            root_group: Some("prod".into()),
+            include_paths: vec!["database".into(), "shared.api_key".into()],
+            allowed_fields: vec!["UserName".into()],
             optional: true,
             reload_on_change: false,
             ..KeePassOptions::default()
@@ -65,7 +69,8 @@ let config = Builder::new()
     .build()
     .expect("configuration builds");
 
-assert!(!config.has("missing.key").unwrap());
+let user = config.get::<String>("database.primary#UserName").unwrap();
+assert!(!user.is_empty());
 ```
 
 **Map exact entries by UUID.** Pass `Mapping` values to `KeePassOptions::mappings` or use
@@ -122,8 +127,8 @@ watcher.stop();
 
 Published snapshots hold mapped values as plaintext `Value::String` entries in memory, so do not
 log a `Config`, `Value`, or `Reload` that contains vault fields. `KeePassFile`, `KeePassOptions`,
-and `Mapping` redact paths, keys, and credentials in `Debug` and return kind-only `SourceError`
-values.
+and `Mapping` redact paths, filters, keys, and credentials in `Debug` and return kind-only
+`SourceError` values.
 
 ## Licence
 
