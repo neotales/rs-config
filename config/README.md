@@ -6,7 +6,7 @@ By [x0craft](https://github.com/x0craft).
 
 [![Neotales](https://github.com/neotales/brand/raw/main/assets/logo.png)](https://github.com/neotales/rs-config)
 
-<!-- badges: crates.io, docs.rs, CI. Add once the crate name and first version exist. -->
+[![crates.io](https://img.shields.io/crates/v/neotales-config.svg)](https://crates.io/crates/neotales-config) [![docs.rs](https://docs.rs/neotales-config/badge.svg)](https://docs.rs/neotales-config) [![CI](https://github.com/neotales/rs-config/actions/workflows/ci.yml/badge.svg)](https://github.com/neotales/rs-config/actions/workflows/ci.yml)
 
 ## Install
 
