@@ -1,7 +1,7 @@
 # rs-config
 
 `neotales-config` merges ordered configuration sources into one immutable, typed snapshot: later
-sources win per key, nested maps merge, and every node remembers the source that wrote it.
+sources win per key, nested maps merge, and every node records the source that wrote it.
 `neotales-config-keepass` adds an opt-in KeePass KDBX source in a separate crate, so the core never
 compiles a vault codec.
 
@@ -18,11 +18,12 @@ under `crates/`.
 | `neotales-config` | `config/` | [config/README.md](config/README.md) |
 | `neotales-config-keepass` | `keepass/` | [keepass/README.md](keepass/README.md) |
 
-A member exists only when it ships, so there are no placeholder crates. The shared toolchain,
-formatting, lint, audit, and release configuration live at the root and apply to every member.
+A member exists only when it ships, so there are no placeholder crates. Planned remote and cloud
+configuration store crates are tracked in [TODO.md](TODO.md). The shared toolchain, formatting,
+lint, audit, and release configuration live at the root and apply to every member.
 
 ## Licence
 
 [MIT](LICENSE.md)
 
-The crate's own documentation is in [`config/docs/`](config/docs/).
+The core crate contracts are documented in [config/docs/contracts.md](config/docs/contracts.md).

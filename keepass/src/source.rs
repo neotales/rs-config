@@ -8,7 +8,8 @@ use std::{
 
 use neotales_config::{Source, SourceError, Value};
 use neotales_keepass::{
-    Entry, KdbxCredentials, KdbxFailureKind, KdbxFile, KdbxReadLimits, ProtectedValue,
+    Entry, Group, KdbxCredentials, KdbxFailureKind, KdbxFile, KdbxReadLimits, KdbxUuid,
+    ProtectedValue,
 };
 
 use crate::Mapping;
@@ -79,10 +80,19 @@ where
     }
 }
 
+enum MappingMode {
+    Explicit,
+    Tree {
+        root_group: Option<String>,
+        include_recycle_bin: bool,
+    },
+}
+
 /// A KeePass KDBX file read as one configuration source.
 ///
-/// Construct one with [`KeePassFile::new`], add the explicit [`Mapping`]s, and register it with
-/// [`neotales_config::Builder::source`]. The structure is:
+/// Construct one with [`KeePassFile::new`], add explicit [`Mapping`]s or enable tree mapping via
+/// [`KeePassFile::tree`], and register it with [`neotales_config::Builder::source`]. The
+/// structure is:
 ///
 /// - the KDBX path is read once per [`Source::load`], always read-only, and the open file is
 ///   passed to the codec as a stream so the provider never buffers the whole vault;
@@ -107,9 +117,10 @@ where
 ///
 /// Validation runs before the vault is opened and before the credential factory is called. The
 /// source rejects, with [`SourceError::invalid`], an unsupported delimiter, a delimiter outside the
-/// core set, no mappings at all, an empty field key, an empty path or empty path component, the
-/// same entry and field mapped twice, the same configuration path mapped twice, and a path that is
-/// a prefix of another path (which would need one node to be both a scalar and a map).
+/// core set, no mappings at all (in explicit mode), an empty field key, an empty path or empty
+/// path component, the same entry and field mapped twice, the same configuration path mapped twice,
+/// and a path that is a prefix of another path (which would need one node to be both a scalar and
+/// a map).
 ///
 /// A mapping that names an absent entry, an absent field, or a field whose bytes are not UTF-8 also
 /// rejects the source. A missing mapping is never skipped, so a partial tree is never published.
@@ -161,6 +172,7 @@ pub struct KeePassFile {
     limits: KdbxReadLimits,
     credentials: Box<dyn CredentialFactory>,
     mappings: Vec<Mapping>,
+    mode: MappingMode,
     delimiter: char,
     optional: bool,
     reload_on_change: bool,
@@ -168,14 +180,16 @@ pub struct KeePassFile {
 
 #[allow(
     clippy::missing_fields_in_debug,
-    reason = "the path, the credential factory, and the mappings are deliberately unreportable; \
-              only counts, the delimiter, the flags, and the non-secret limits are printed"
+    reason = "the path, the credential factory, the root group, and the mappings are \
+              deliberately unreportable; only counts, mode, the delimiter, the flags, and the \
+              non-secret limits are printed"
 )]
 impl fmt::Debug for KeePassFile {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         output
             .debug_struct("KeePassFile")
             .field("mappings", &self.mappings.len())
+            .field("tree_mode", &matches!(self.mode, MappingMode::Tree { .. }))
             .field("delimiter", &self.delimiter)
             .field("limits", &self.limits)
             .field("optional", &self.optional)
@@ -207,10 +221,63 @@ impl KeePassFile {
             limits,
             credentials: Box::new(credentials),
             mappings: Vec::new(),
+            mode: MappingMode::Explicit,
             delimiter: '.',
             optional: false,
             reload_on_change: true,
         }
+    }
+
+    /// Maps the entire vault tree into nested configuration maps using group names and entry
+    /// titles instead of explicit UUID mappings.
+    ///
+    /// Each entry's `Password` field maps to `<group>.<title>` (or `<title>` under the selected
+    /// root), and every entry field maps to `<group>.<title>#<field>`.
+    #[must_use]
+    pub fn tree(mut self) -> Self {
+        if matches!(self.mode, MappingMode::Explicit) {
+            self.mode = MappingMode::Tree {
+                root_group: None,
+                include_recycle_bin: false,
+            };
+        }
+        self
+    }
+
+    /// Scopes tree-mode mapping to a subgroup path split by [`Self::delimiter`].
+    ///
+    /// Enables tree mode if explicit mappings were not configured.
+    #[must_use]
+    pub fn root_group(mut self, group: impl Into<String>) -> Self {
+        let include_recycle_bin = match self.mode {
+            MappingMode::Explicit => false,
+            MappingMode::Tree {
+                include_recycle_bin,
+                ..
+            } => include_recycle_bin,
+        };
+        self.mode = MappingMode::Tree {
+            root_group: Some(group.into()),
+            include_recycle_bin,
+        };
+        self
+    }
+
+    /// Controls whether the vault's recycle bin group is included in tree mode.
+    ///
+    /// By default the recycle bin is skipped. Enables tree mode if explicit mappings were not
+    /// configured.
+    #[must_use]
+    pub fn include_recycle_bin(mut self, include: bool) -> Self {
+        let root_group = match self.mode {
+            MappingMode::Explicit => None,
+            MappingMode::Tree { root_group, .. } => root_group,
+        };
+        self.mode = MappingMode::Tree {
+            root_group,
+            include_recycle_bin: include,
+        };
+        self
     }
 
     /// Treats an absent vault as an empty source instead of an error.
@@ -349,20 +416,22 @@ impl KeePassFile {
         Ok(paths)
     }
 
-    /// Reads the vault once and builds the mapped tree.
+    /// Validates configuration and reads the vault once to build the mapped tree.
     fn load_tree(&self) -> Result<BTreeMap<String, Value>, SourceError> {
-        let paths = self.validated_paths()?;
+        match &self.mode {
+            MappingMode::Explicit => self.load_explicit_tree(),
+            MappingMode::Tree {
+                root_group,
+                include_recycle_bin,
+            } => self.load_walked_tree(root_group.as_deref(), *include_recycle_bin),
+        }
+    }
 
-        let file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(error) if self.optional && error.kind() == io::ErrorKind::NotFound => {
-                return Ok(BTreeMap::new());
-            }
-            Err(_) => return Err(SourceError::unavailable()),
+    fn load_explicit_tree(&self) -> Result<BTreeMap<String, Value>, SourceError> {
+        let paths = self.validated_paths()?;
+        let Some(database) = self.open_and_load()? else {
+            return Ok(BTreeMap::new());
         };
-        let mut credentials = self.credentials.credentials()?;
-        let database = KdbxFile::load(file, &mut credentials, &self.limits)
-            .map_err(|error| map_failure(error.kind))?;
 
         let mut root = BTreeMap::new();
         for (mapping, components) in self.mappings.iter().zip(paths) {
@@ -374,6 +443,135 @@ impl KeePassFile {
         }
         Ok(root)
     }
+
+    fn load_walked_tree(
+        &self,
+        root_group: Option<&str>,
+        include_recycle_bin: bool,
+    ) -> Result<BTreeMap<String, Value>, SourceError> {
+        if !SUPPORTED_DELIMITERS.contains(&self.delimiter) {
+            return Err(SourceError::invalid());
+        }
+        if !self.mappings.is_empty() {
+            return Err(SourceError::invalid());
+        }
+        let segments: Option<Vec<&str>> = match root_group {
+            Some(path) => {
+                if path.is_empty() {
+                    return Err(SourceError::invalid());
+                }
+                let parts: Vec<&str> = path.split(self.delimiter).collect();
+                if parts.iter().any(|segment| segment.is_empty()) {
+                    return Err(SourceError::invalid());
+                }
+                Some(parts)
+            }
+            None => None,
+        };
+
+        let Some(database) = self.open_and_load()? else {
+            return Ok(BTreeMap::new());
+        };
+
+        let recycle_bin_id = (!include_recycle_bin
+            && database.meta.recycle_bin_enabled
+            && database.meta.recycle_bin_uuid != KdbxUuid::ZERO)
+            .then_some(database.meta.recycle_bin_uuid);
+
+        let start = match segments {
+            Some(parts) => resolve_group(&database.root, &parts, recycle_bin_id)?,
+            None => &database.root,
+        };
+
+        let mut root = BTreeMap::new();
+        walk_group(start, recycle_bin_id, &mut root)?;
+        Ok(root)
+    }
+
+    fn open_and_load(&self) -> Result<Option<neotales_keepass::KeePassDatabase>, SourceError> {
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if self.optional && error.kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(_) => return Err(SourceError::unavailable()),
+        };
+        let mut credentials = self.credentials.credentials()?;
+        let database = KdbxFile::load(file, &mut credentials, &self.limits)
+            .map_err(|error| map_failure(error.kind))?;
+        Ok(Some(database))
+    }
+}
+
+fn resolve_group<'a>(
+    mut current: &'a Group,
+    segments: &[&str],
+    recycle_bin_id: Option<KdbxUuid>,
+) -> Result<&'a Group, SourceError> {
+    for &segment in segments {
+        let mut matches = current
+            .groups
+            .iter()
+            .filter(|child| recycle_bin_id != Some(child.id) && child.name == segment);
+        let found = matches.next().ok_or_else(SourceError::invalid)?;
+        if matches.next().is_some() {
+            return Err(SourceError::invalid());
+        }
+        current = found;
+    }
+    Ok(current)
+}
+
+fn walk_group(
+    group: &Group,
+    recycle_bin_id: Option<KdbxUuid>,
+    target: &mut BTreeMap<String, Value>,
+) -> Result<(), SourceError> {
+    let mut seen_titles = BTreeSet::new();
+
+    for entry in &group.entries {
+        let title = field_text(entry, "Title")?;
+        if title.is_empty() || !seen_titles.insert(title.clone()) {
+            return Err(SourceError::invalid());
+        }
+
+        if let Some(password) = entry.field("Password") {
+            let text = reveal(&password.value)?;
+            if target.contains_key(&title) {
+                return Err(SourceError::invalid());
+            }
+            target.insert(title.clone(), Value::String(text));
+        }
+
+        for field in &entry.fields {
+            if field.key.is_empty() {
+                return Err(SourceError::invalid());
+            }
+            let text = reveal(&field.value)?;
+            let key = format!("{title}#{}", field.key);
+            if target.contains_key(&key) {
+                return Err(SourceError::invalid());
+            }
+            target.insert(key, Value::String(text));
+        }
+    }
+
+    for child in &group.groups {
+        if recycle_bin_id == Some(child.id) {
+            continue;
+        }
+        if child.name.is_empty()
+            || target.contains_key(&child.name)
+            || seen_titles.contains(&child.name)
+        {
+            return Err(SourceError::invalid());
+        }
+        let mut child_map = BTreeMap::new();
+        walk_group(child, recycle_bin_id, &mut child_map)?;
+        target.insert(child.name.clone(), Value::Map(child_map));
+    }
+
+    Ok(())
 }
 
 impl Source for KeePassFile {

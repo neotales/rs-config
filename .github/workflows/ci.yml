@@ -57,6 +57,9 @@ jobs:
       - name: Test without default features
         run: cargo test --workspace --all-targets --no-default-features
 
+      - name: Doctests
+        run: cargo test --workspace --doc --all-features
+
       - name: Documentation
         env:
           RUSTDOCFLAGS: "-D warnings"

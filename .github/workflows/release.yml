@@ -1,37 +1,18 @@
 name: release
 
-# This workflow verifies a release tag. It does not publish.
+# Publishing is driven by a `v*` tag, never by a branch. The tag must equal `v`
+# plus the version in every crate manifest (`config/Cargo.toml` and
+# `keepass/Cargo.toml`), so the released artifacts match a named commit.
 #
-# Publishing was automated until it was found to make a promise it could not
-# keep. `cargo publish` does not upload `target/package/<name>-<version>.crate`;
-# it repackages the checkout and uploads that repackaging. A preceding
-# `cargo publish --dry-run` proves only that the packaging was byte-identical at
-# that moment, not that the second packaging, the one whose bytes are sent, is.
-# Driving the crates.io upload API from here instead would put the registry
-# token inside this automation and would still be unprovable without a real
-# publish: the Cargo documentation of the endpoint says the crates.io rules it
-# lists are not exhaustive. Both options spend an immutable version if they are
-# wrong, so the workflow no longer publishes at all.
+# Trusted publishing: the publish job asks crates.io for a short-lived token
+# over OIDC. There is no CARGO_REGISTRY_TOKEN secret in this repository.
+# crates.io cannot bootstrap a brand-new crate over OIDC, so the first publish
+# of a new crate uses ~/work/rs/publish.sh manually. See RELEASE.md.
 #
-# What remains is the proof that is real: the group packages together, in
-# dependency order, against a staged registry built from the committed
-# `Cargo.lock`; the gate writes one machine-readable record naming the commit,
-# the clean flag, and each verified artifact's SHA-256 and manifest digest, and
-# prints the SHA-256 of that record; and preflight consumes exactly that record,
-# refusing a stale commit, a changed manifest, a missing artifact or an artifact
-# whose bytes no longer match before it asks crates.io anything. The record's own
-# digest is captured as a step output from the gate step and passed to preflight
-# as a separate input, so a record and its artifacts rewritten together after the
-# gate does not agree with the value this job already holds. The recorded digest
-# is what a human compares with the artifact downloaded after a manual publish.
-# See RELEASE.md, section "Publishing by hand".
-#
-# This repository is a virtual workspace: the crates live in top-level
-# directories, `config/` is `neotales-config`, and `keepass/` is
-# `neotales-config-keepass` at the same version.
-#
-# The tag must equal `v` plus the version in every crate manifest, so the tree
-# this workflow verified is a thing that can be named.
+# The publish job sets no GitHub environment on purpose. The trusted publisher
+# saved on crates.io has an empty environment, and crates.io compares that field
+# with the job's, so an environment on either side alone fails the token
+# exchange.
 
 on:
   push:
@@ -50,8 +31,8 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # Runs on both triggers. This is the whole release for a manual run: checks,
-  # a `cargo publish --dry-run`, and the packaging gate. Nothing publishes.
+  # Runs on both triggers. On workflow_dispatch this job runs checks, doctests,
+  # and the staged packaging gate without publishing.
   check:
     name: pre-publish checks
     runs-on: ubuntu-latest
@@ -75,26 +56,11 @@ jobs:
       - name: Test without default features
         run: cargo test --workspace --all-targets --no-default-features
 
-      # This exercises the publish path's packaging and verification build. It
-      # is a packaging smoke test only: it does not prove that a later real
-      # `cargo publish` would send the same bytes, and nothing in this workflow
-      # relies on it for that.
-      - name: Package the publish path without publishing
-        run: cargo publish -p neotales-config --dry-run --locked
+      - name: Doctests
+        run: cargo test --workspace --doc --all-features
 
-      # A tag run repeats this gate in the verify job, immediately before the
-      # digest is recorded, so it is not run twice here. A manual run never
-      # reaches that job; this is the pre-flight that tells you the tree
-      # packages and the version can be released before you tag it. The gate
-      # writes the record preflight consumes; the path is outside the checkout
-      # so writing it cannot change the tree the record describes. The gate also
-      # writes the record's SHA-256 to a separate path, which this step captures
-      # as its output. That value comes from the runner's step context, not from
-      # the workspace, so a later rewrite of the record and artifacts cannot
-      # change it.
-      - name: Verify the provider packages against the candidate core
+      - name: Package the group against a staged registry
         id: gate
-        if: github.event_name == 'workflow_dispatch'
         run: |
           set -euo pipefail
           python3 eng/release/stage_gate.py gate \
@@ -103,7 +69,7 @@ jobs:
           digest=$(cat "$RUNNER_TEMP/gate-record.sha256")
           echo "record_sha256=$digest" >> "$GITHUB_OUTPUT"
 
-      - name: Consume the gate record and report the manual plan
+      - name: Verify preflight against the gate record
         if: github.event_name == 'workflow_dispatch'
         env:
           EXPECTED_RECORD_SHA256: ${{ steps.gate.outputs.record_sha256 }}
@@ -122,7 +88,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Compare the tag with the crate manifest
+      - name: Compare the tag with every crate manifest
         env:
           TAG: ${{ github.ref_name }}
         run: |
@@ -169,99 +135,93 @@ jobs:
               sys.exit(1)
           PY
 
-  verify:
-    name: verify the tag (publishing is disabled)
-    # A push of a `v*` tag, and nothing else. A manual run must stay a
-    # verification of the tree it was started from, at whatever ref that is.
+  publish:
+    name: publish to crates.io
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [check, version]
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # Read-only, and no `id-token`: this job holds no credential of any kind
-    # and has no step that could publish.
+    # No GitHub environment, deliberately. The trusted publisher stored on
+    # crates.io has an empty environment, and crates.io compares that field with
+    # the job's. Setting `environment:` here makes the OIDC token exchange fail.
     permissions:
+      id-token: write
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: ./.github/actions/setup-rust
         with:
-          cache-key: release-verify
+          cache-key: release-publish
 
-      # The gate packages and verifies the group against a staged registry
-      # built from Cargo.lock, writes the durable record of the captured
-      # digests, and writes that record's SHA-256 to a separate path. This step
-      # captures the digest as its output immediately, so the value lives in the
-      # runner's step context rather than in the workspace the record and
-      # artifacts sit in. Nothing publishes.
-      - name: Verify the group packages as a group
-        id: gate
-        run: |
-          set -euo pipefail
-          python3 eng/release/stage_gate.py gate \
-            --record "$RUNNER_TEMP/gate-record.json" \
-            --record-sha256-out "$RUNNER_TEMP/gate-record.sha256"
-          digest=$(cat "$RUNNER_TEMP/gate-record.sha256")
-          echo "record_sha256=$digest" >> "$GITHUB_OUTPUT"
+      - name: Exchange the OIDC token for a crates.io token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
-      # Consumes exactly the record above. The record bytes are checked against
-      # the digest captured from the gate step before the record is parsed; a
-      # record and artifacts rewritten together still fail that comparison. It
-      # then validates the recorded commit, clean flag, manifests and artifact
-      # bytes before any registry query, so a modified or missing artifact stops
-      # the run before a plan exists. It does not repackage, and it does not
-      # re-hash an artifact into a new reference. The registry comparison is
-      # read-only.
-      - name: Consume the gate record and the manual plan
+      # One exchange covers every crate in this repository whose trusted
+      # publisher matches release.yml and an empty environment. Publish
+      # neotales-config first, then retry neotales-config-keepass while the
+      # index catches up. A re-run skips a version already on crates.io.
+      - name: Publish workspace crates in dependency order
         env:
-          EXPECTED_RECORD_SHA256: ${{ steps.gate.outputs.record_sha256 }}
-          PLAN: ${{ runner.temp }}/preflight.txt
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           set -euo pipefail
-          python3 eng/release/stage_gate.py preflight \
-            --record "$RUNNER_TEMP/gate-record.json" \
-            --expected-record-sha256 "$EXPECTED_RECORD_SHA256" \
-            --artifact-dir target/package | tee "$PLAN"
 
-      # The digests above are only meaningful for this exact tag, from an
-      # unmodified tree. The gate record already rejects a stale commit, a dirty
-      # checkout, a changed manifest and a changed artifact; this is the second,
-      # independent check that the job is looking at the tag it claims.
-      - name: Prove the checkout is the tag, unmodified
-        env:
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          described=$(git describe --tags --exact-match HEAD 2>/dev/null || true)
-          if [ "$described" != "$TAG" ]; then
-            echo "::error::HEAD is ${described:-<no exact tag>}, not ${TAG}"
-            exit 1
-          fi
-          if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
-            echo "::error::the checkout has changes; the recorded digests did not come from this tag alone"
-            git status --short
-            exit 1
-          fi
+          version_of() {
+            python3 - "$1" <<'PY'
+          import sys
+          import tomllib
+          with open(sys.argv[1], "rb") as handle:
+              version = tomllib.load(handle)["package"]["version"]
+          if not isinstance(version, str):
+              raise SystemExit(f"{sys.argv[1]} version is not a string")
+          print(version)
+          PY
+          }
 
-      # A deliberate warning, not a silent success: the tag is verified, not
-      # released. The summary is what a human copies into the next step.
-      - name: State that nothing was published
-        env:
-          PLAN: ${{ runner.temp }}/preflight.txt
-        run: |
-          set -euo pipefail
-          {
-            echo "## Nothing was published"
-            echo
-            echo "Automated publishing is disabled. crates.io cannot be proven to"
-            echo "have received the bytes this run verified, so the upload is a"
-            echo "manual step. Verify the work above, then follow RELEASE.md"
-            echo "section \"Publishing by hand\"."
-            echo
-            echo "Recorded artifacts and registry state:"
-            echo
-            echo '```text'
-            cat "$PLAN"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "::warning title=Publishing is manual::Nothing was published. Follow RELEASE.md section 'Publishing by hand'."
+          registry_has() {
+            local crate="$1" version="$2" code
+            code=$(curl -sS -o /dev/null -w '%{http_code}' \
+              -H 'User-Agent: neotales-release (https://github.com/neotales)' \
+              "https://crates.io/api/v1/crates/${crate}/${version}" || echo 000)
+            [ "$code" = "200" ]
+          }
+
+          publish_crate() {
+            local package="$1" manifest="$2"
+            local version attempt output status
+            version=$(version_of "$manifest")
+            if registry_has "$package" "$version"; then
+              echo "$package $version is already on crates.io; not publishing again"
+              return 0
+            fi
+            for attempt in $(seq 1 15); do
+              set +e
+              output=$(cargo publish -p "$package" --locked 2>&1)
+              status=$?
+              set -e
+              printf '%s\n' "$output"
+              if [ "$status" -eq 0 ]; then
+                echo "uploaded $package $version"
+                return 0
+              fi
+              if printf '%s\n' "$output" | grep -F 'already uploaded' >/dev/null; then
+                echo "$package $version already uploaded; not publishing again"
+                return 0
+              fi
+              if printf '%s\n' "$output" | grep -F 'failed to select a version for the requirement' >/dev/null \
+                || printf '%s\n' "$output" | grep -Eiq '429|rate limit|too many requests'; then
+                echo "retryable publish failure for $package (attempt $attempt); waiting 20s"
+                sleep 20
+                continue
+              fi
+              echo "publish of $package failed"
+              return 1
+            done
+            echo "publish of $package did not succeed after retries"
+            return 1
+          }
+
+          publish_crate neotales-config config/Cargo.toml
+          publish_crate neotales-config-keepass keepass/Cargo.toml

@@ -141,3 +141,19 @@ pub use self::source::TomlFile;
 pub use self::source::YamlFile;
 #[cfg(feature = "environment")]
 pub use self::source::{Case, Environment};
+
+#[cfg(all(
+    doctest,
+    feature = "args",
+    feature = "environment",
+    feature = "dotenv",
+    feature = "json",
+    feature = "json5",
+    feature = "jsonc",
+    feature = "toml",
+    feature = "yaml",
+    feature = "ini",
+    feature = "reload"
+))]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
