@@ -17,9 +17,6 @@ const OPTIONAL_DEPS: [&str; 10] = [
 
 fn cargo_tree_for_feature(target_dir: &std::path::Path, feature: Option<&str>) -> String {
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace = manifest
-        .parent()
-        .expect("the crate directory is inside the workspace root");
 
     let mut command = Command::new(env!("CARGO"));
     command
@@ -33,7 +30,7 @@ fn cargo_tree_for_feature(target_dir: &std::path::Path, feature: Option<&str>) -
             "--edges",
             "normal",
         ])
-        .current_dir(workspace)
+        .current_dir(manifest)
         .env("CARGO_TARGET_DIR", target_dir);
 
     if let Some(feature) = feature {

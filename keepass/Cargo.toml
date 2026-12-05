@@ -1,6 +1,6 @@
 [package]
 name = "neotales-config-keepass"
-description = "Opt-in KeePass KDBX configuration source: explicit entry fields mapped to explicit paths"
+description = "KeePass KDBX configuration source for neotales-config: tree mapping, prefix filters, or explicit UUID mappings"
 version = "0.0.0-alpha.0"
 edition = "2024"
 rust-version = "1.100"
@@ -44,3 +44,6 @@ harness = false
 
 [lints]
 workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
