@@ -17,6 +17,7 @@ dependencies = [
  "cipher",
  "cpubits",
  "cpufeatures",
+ "zeroize",
 ]
 
 [[package]]
@@ -59,6 +60,7 @@ dependencies = [
  "blake2",
  "cpufeatures",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -107,6 +109,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -197,6 +200,7 @@ dependencies = [
  "block-buffer",
  "crypto-common",
  "inout",
+ "zeroize",
 ]
 
 [[package]]
@@ -333,6 +337,7 @@ dependencies = [
  "const-oid",
  "crypto-common",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -442,6 +447,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
  "typenum",
+ "zeroize",
 ]
 
 [[package]]
@@ -527,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-config"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "criterion",
  "json5",
@@ -544,7 +550,7 @@ dependencies = [
 
 [[package]]
 name = "neotales-config-keepass"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 dependencies = [
  "criterion",
  "neotales-config",
@@ -572,9 +578,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-keepass"
-version = "0.0.0-alpha.3"
+version = "0.0.0-alpha.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7177ae916cde574bf04b26ef77b6c45c26b2e072b524d03b48e87f28ca1eeb4"
+checksum = "dd32843b198f51c32be94456593b33339b2468a27803357788c2a39d4cba4c3b"
 dependencies = [
  "aes",
  "argon2",

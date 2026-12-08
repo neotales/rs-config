@@ -12,16 +12,16 @@ By [x0craft](https://github.com/x0craft).
 ## Install
 
 ```sh
-cargo add neotales-config@0.0.0-alpha.0
-cargo add neotales-config-keepass@0.0.0-alpha.0
+cargo add neotales-config@0.0.0-alpha.1
+cargo add neotales-config-keepass@0.0.0-alpha.1
 ```
 
 Add `--features reload` when using `Builder::build_reloadable`. Add
-`neotales-keepass@0.0.0-alpha.3` directly only when constructing `KeePassFile`, `Mapping`,
+`neotales-keepass@0.0.0-alpha.6` directly only when constructing `KeePassFile`, `Mapping`,
 `KdbxReadLimits`, or a custom `CredentialFactory`.
 
 ```sh
-cargo add neotales-config-keepass@0.0.0-alpha.0 --features reload
+cargo add neotales-config-keepass@0.0.0-alpha.1 --features reload
 ```
 
 ## What you can do 🔐

@@ -1,7 +1,7 @@
 [package]
 name = "neotales-config-keepass"
 description = "KeePass KDBX configuration source for neotales-config: tree mapping, prefix filters, or explicit UUID mappings"
-version = "0.0.0-alpha.0"
+version = "0.0.0-alpha.1"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -26,11 +26,11 @@ reload = ["neotales-config/reload"]
 # The version is required as well as the path: the path makes the local
 # workspace resolve this checkout, and the version is what a published package
 # records. Both crates are released together at the group version.
-neotales-config = { version = "0.0.0-alpha.0", path = "../config", default-features = false }
+neotales-config = { version = "0.0.0-alpha.1", path = "../config", default-features = false }
 # Published from rs-keepass. The local checkout was released as this version;
 # the public API used here is `KdbxFile`, `KdbxCredentials`, `KdbxReadLimits`,
 # `KdbxUuid`, and the document model.
-neotales-keepass = "0.0.0-alpha.3"
+neotales-keepass = "0.0.0-alpha.6"
 
 [dev-dependencies]
 # The benchmark harness; see the core crate's manifest for why the default
