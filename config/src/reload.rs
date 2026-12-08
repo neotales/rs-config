@@ -862,25 +862,6 @@ impl Fingerprints {
     }
 }
 
-pub(crate) fn is_true_not_found(path: &Path, error: &io::Error) -> bool {
-    if error.kind() != io::ErrorKind::NotFound {
-        return false;
-    }
-    #[cfg(windows)]
-    {
-        for ancestor in path.ancestors().skip(1) {
-            if let Ok(meta) = std::fs::symlink_metadata(ancestor)
-                && !meta.is_dir()
-            {
-                return false;
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = path;
-    true
-}
-
 impl Fingerprint {
     fn of(path: &Path) -> Self {
         // The open and read results decide. There is no existence check that a file could appear or
@@ -890,7 +871,7 @@ impl Fingerprint {
                 Ok(value) => Self::Present(value),
                 Err(_) => Self::Unreadable,
             },
-            Err(error) if is_true_not_found(path, &error) => Self::Absent,
+            Err(error) if crate::source::file::is_true_not_found(path, &error) => Self::Absent,
             Err(_) => Self::Unreadable,
         }
     }

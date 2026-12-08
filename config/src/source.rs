@@ -17,9 +17,10 @@ mod environment;
     feature = "jsonc",
     feature = "toml",
     feature = "yaml",
-    feature = "ini"
+    feature = "ini",
+    feature = "reload"
 ))]
-mod file;
+pub(crate) mod file;
 #[cfg(feature = "ini")]
 mod ini;
 #[cfg(feature = "json")]

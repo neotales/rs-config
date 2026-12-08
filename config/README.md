@@ -11,14 +11,14 @@ By [x0craft](https://github.com/x0craft).
 ## Install
 
 ```sh
-cargo add neotales-config@0.0.0-alpha.1
+cargo add neotales-config@0.0.0-alpha.2
 ```
 
 No feature is on by default, and the core has no parser or network dependencies. Enable only the
 sources you read:
 
 ```sh
-cargo add neotales-config@0.0.0-alpha.1 --features args,environment,toml,reload
+cargo add neotales-config@0.0.0-alpha.2 --features args,environment,toml,reload
 ```
 
 | Feature | Provider | Reads | Adds |

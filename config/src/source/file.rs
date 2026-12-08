@@ -1,8 +1,36 @@
 //! Shared path and text handling for the file-format sources.
 
-use std::path::Path;
+use std::{io, path::Path};
 
+#[cfg(any(
+    feature = "dotenv",
+    feature = "json",
+    feature = "json5",
+    feature = "jsonc",
+    feature = "toml",
+    feature = "yaml",
+    feature = "ini"
+))]
 use crate::SourceError;
+
+pub(crate) fn is_true_not_found(path: &Path, error: &io::Error) -> bool {
+    if error.kind() != io::ErrorKind::NotFound {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        for ancestor in path.ancestors().skip(1) {
+            if let Ok(meta) = std::fs::symlink_metadata(ancestor)
+                && !meta.is_dir()
+            {
+                return false;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    true
+}
 
 /// Reads one file as bytes.
 ///
@@ -18,10 +46,19 @@ use crate::SourceError;
 /// of assuming the file is unchanged.
 ///
 /// [`SourceError::unavailable`] carries no path, no bytes, and no operating-system message.
+#[cfg(any(
+    feature = "dotenv",
+    feature = "json",
+    feature = "json5",
+    feature = "jsonc",
+    feature = "toml",
+    feature = "yaml",
+    feature = "ini"
+))]
 pub(crate) fn read_bytes(path: &Path, optional: bool) -> Result<Option<Vec<u8>>, SourceError> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if optional && crate::reload::is_true_not_found(path, &error) => Ok(None),
+        Err(error) if optional && is_true_not_found(path, &error) => Ok(None),
         Err(_) => Err(SourceError::unavailable()),
     }
 }
