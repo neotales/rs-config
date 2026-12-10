@@ -15,15 +15,15 @@ This workspace ships two crates at the group version: `neotales-config` in `conf
 version as well as by path, so `neotales-config` always publishes first.
 
 Because `neotales-config` at a new version is not on crates.io before release, `cargo publish -p
-neotales-config-keepass --dry-run` cannot resolve it directly. Use `eng/release/stage_gate.py gate`
+neotales-config-keepass --dry-run` cannot resolve it directly. Use `eng/release/stage-gate`
 to package and verify the full group against a local staged registry built from `Cargo.lock`:
 
 ```sh
-python3 eng/release/stage_gate.py gate \
+./eng/release/stage-gate gate \
   --record target/package/gate-record.json \
   --record-sha256-out target/package/gate-record.sha256
 RECORD_SHA256=$(cat target/package/gate-record.sha256)
-python3 eng/release/stage_gate.py preflight \
+./eng/release/stage-gate preflight \
   --record target/package/gate-record.json \
   --expected-record-sha256 "$RECORD_SHA256" \
   --artifact-dir target/package
@@ -43,7 +43,7 @@ no token enters this repository or shell history.
 
 1. Set `version = "0.0.0-alpha.0"` in `config/Cargo.toml` and `keepass/Cargo.toml`, run
    `cargo build` so `Cargo.lock` matches, and commit on a clean working tree.
-2. Run `stage_gate.py gate` and `stage_gate.py preflight` to verify both crates package together
+2. Run `./eng/release/stage-gate gate` and `./eng/release/stage-gate preflight` to verify both crates package together
    and confirm `0.0.0-alpha.0` is `absent` on crates.io.
 3. Upload the core crate first, then verify it is live on crates.io before uploading the provider:
 
@@ -54,10 +54,10 @@ no token enters this repository or shell history.
    Wait for the index entry and confirm the downloaded `.crate` matches the recorded gate digest:
 
    ```sh
-   version=$(python3 -c 'import tomllib;print(tomllib.load(open("config/Cargo.toml","rb"))["package"]["version"])')
+   version=$(MANIFEST=config/Cargo.toml vjs .github/scripts/package-version.vts)
    curl -fsSL -o "/tmp/neotales-config-$version.crate" \
      "https://static.crates.io/crates/neotales-config/neotales-config-$version.crate"
-   python3 eng/release/stage_gate.py state --manifest config/Cargo.toml --artifact-dir /tmp
+   ./eng/release/stage-gate state --manifest config/Cargo.toml --artifact-dir /tmp
    ```
 
 4. Upload the provider crate second, then verify its downloaded `.crate` matches as well:
@@ -67,10 +67,10 @@ no token enters this repository or shell history.
    ```
 
    ```sh
-   version=$(python3 -c 'import tomllib;print(tomllib.load(open("keepass/Cargo.toml","rb"))["package"]["version"])')
+   version=$(MANIFEST=keepass/Cargo.toml vjs .github/scripts/package-version.vts)
    curl -fsSL -o "/tmp/neotales-config-keepass-$version.crate" \
      "https://static.crates.io/crates/neotales-config-keepass/neotales-config-keepass-$version.crate"
-   python3 eng/release/stage_gate.py state --manifest keepass/Cargo.toml --artifact-dir /tmp
+   ./eng/release/stage-gate state --manifest keepass/Cargo.toml --artifact-dir /tmp
    ```
 
 5. Configure the Trusted Publisher on crates.io for both `neotales-config` and
@@ -98,12 +98,12 @@ no token enters this repository or shell history.
    git push origin vX.Y.Z
    ```
 
-4. `release.yml` runs formatting, clippy, tests, doctests, and `stage_gate.py gate`, verifies the
+4. `release.yml` runs formatting, clippy, tests, doctests, and `stage-gate gate`, verifies the
    tag matches every manifest version, exchanges a GitHub OIDC token via
    `rust-lang/crates-io-auth-action`, publishes `neotales-config`, waits through index lag if
    needed, and publishes `neotales-config-keepass`.
 
-A manual `workflow_dispatch` run executes checks and `stage_gate.py preflight` only and publishes
+A manual `workflow_dispatch` run executes checks and `stage-gate preflight` only and publishes
 nothing.
 
 ## What is not allowed

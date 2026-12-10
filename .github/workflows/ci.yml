@@ -98,6 +98,11 @@ jobs:
         with:
           cache-key: release-gate
 
+      - uses: ./.github/actions/setup-vjs
+
+      - name: Run release gate unit tests
+        run: vjs test eng/release/stage-gate.test.vts
+
       # The release workflow runs this same script to verify a tag. Here it runs
       # with the failure injection: a gate that has never been seen rejecting
       # anything is not a gate. The injection stages the registry without the
@@ -112,7 +117,7 @@ jobs:
       # publishing path or token read; and runs the gate from outside the
       # repository root. Nothing is published.
       - name: Package the group against a staged registry
-        run: python3 eng/release/stage_gate.py gate --self-test
+        run: ./eng/release/stage-gate gate --self-test
 
   msrv:
     name: msrv
@@ -128,33 +133,12 @@ jobs:
         with:
           cache-key: msrv
 
+      - uses: ./.github/actions/setup-vjs
+
       # Every workspace member must declare the same minimum, not just the
       # first package cargo happens to list.
       - name: Check the declared minimum Rust version
-        run: |
-          cargo metadata --no-deps --format-version 1 > metadata.json
-          python3 - <<'PY'
-          import json
-          import sys
-
-          with open("metadata.json", encoding="utf-8") as handle:
-              packages = json.load(handle)["packages"]
-
-          if not packages:
-              sys.exit("cargo metadata listed no packages")
-
-          failed = False
-          for package in packages:
-              declared = package.get("rust_version") or ""
-              print(f"{package['name']}: rust-version {declared or '<unset>'}")
-              if declared != "1.100":
-                  print(
-                      f"::error::{package['name']} must declare "
-                      f'rust-version = "1.100", found {declared or "<unset>"}.'
-                  )
-                  failed = True
-          sys.exit(1 if failed else 0)
-          PY
+        run: vjs .github/scripts/check-msrv.vts
 
       - name: Test on the minimum supported Rust version
         run: cargo test --workspace --all-targets --all-features

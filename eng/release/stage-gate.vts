@@ -1,0 +1,3287 @@
+// Package-verification gate for a group release. It never publishes.
+//
+// Ported from the Python stage gate to VaelJS. Preserves every check, subcommand
+// (`gate`, `state`, `preflight`), `--self-test`, and the signed-digest record
+// contract between `gate` and `preflight`.
+
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import process from "node:process";
+import crypto from "node:crypto";
+import zlib from "node:zlib";
+import { Buffer } from "node:buffer";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseToml, type TomlTable, type TomlValue } from "../lib/toml.vts";
+
+export const INDEX_BASE = "https://index.crates.io/";
+export const MEMBERS: readonly string[] = ["config", "keepass"];
+export const WORK_PREFIX = "release-gate-";
+
+export const RECORD_FORMAT = 1;
+export const RECORD_FILENAME = "gate-record.json";
+export const RECORD_KEYS = new Set(["format", "commit", "clean", "members"]);
+export const RECORD_MEMBER_KEYS = new Set([
+  "name",
+  "version",
+  "artifact",
+  "sha256",
+  "manifest",
+  "manifest_sha256",
+]);
+
+export const ABSENT = "absent";
+export const IDENTICAL = "identical";
+export const DIFFERENT = "different";
+export const YANKED = "yanked";
+
+const SELF_PATH = fileURLToPath(import.meta.url);
+const DEFAULT_ROOT = path.resolve(path.dirname(SELF_PATH), "../..");
+
+export class GateError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GateError";
+  }
+}
+
+export interface ArtifactRecord {
+  name: string;
+  version: string;
+  artifact: string;
+  sha256: string;
+  manifest: string;
+  manifest_sha256: string;
+}
+
+export interface ReleaseRecord {
+  commit: string;
+  clean: boolean;
+  members: ArtifactRecord[];
+}
+
+export interface Capture {
+  name: string;
+  version: string;
+  path: string;
+  digest: string;
+}
+
+export interface MemberState {
+  name: string;
+  version: string;
+  expected: string;
+  state: string;
+  published: string | null;
+  yanked: boolean;
+}
+
+export interface ReleasePlan {
+  members: MemberState[];
+  pending: string[];
+  blocking: string[];
+}
+
+export interface ArtifactInput {
+  name: string;
+  version: string;
+  artifact: string;
+  digest: string;
+}
+
+type ParsedCommand =
+  | {
+      command: "gate";
+      root: string;
+      indexBase: string;
+      record: string | null;
+      recordSha256Out: string | null;
+      selfTest: boolean;
+      keepWork: boolean;
+    }
+  | {
+      command: "state";
+      manifest: string;
+      artifactDir: string;
+      indexBase: string;
+    }
+  | {
+      command: "preflight";
+      root: string;
+      record: string;
+      expectedRecordSha256: string;
+      artifactDir: string;
+      indexBase: string;
+    };
+
+// --------------------------------------------------------------------------
+// CLI parsing (via wrapper env vars STAGE_GATE_ARGC / STAGE_GATE_ARG_i)
+// --------------------------------------------------------------------------
+
+function readCliArgv(): string[] {
+  const argcRaw = process.env["STAGE_GATE_ARGC"];
+  if (argcRaw !== undefined) {
+    const argc = Number.parseInt(argcRaw, 10);
+    if (!Number.isFinite(argc) || argc < 0) {
+      throw new GateError(`invalid STAGE_GATE_ARGC: ${argcRaw}`);
+    }
+    const args: string[] = [];
+    for (let i = 0; i < argc; i++) {
+      args.push(process.env[`STAGE_GATE_ARG_${i}`] ?? "");
+    }
+    return args;
+  }
+
+  // Fallback for direct `vjs eng/release/stage-gate.vts` execution using env vars.
+  const cmd = process.env["STAGE_GATE_COMMAND"];
+  if (!cmd) {
+    return [];
+  }
+  const args: string[] = [cmd];
+  const addOpt = (flag: string, envName: string): void => {
+    const val = process.env[envName];
+    if (val !== undefined && val !== "") {
+      args.push(flag, val);
+    }
+  };
+  const addBool = (flag: string, envName: string): void => {
+    const val = (process.env[envName] ?? "").toLowerCase();
+    if (val === "1" || val === "true" || val === "yes") {
+      args.push(flag);
+    }
+  };
+  addOpt("--root", "STAGE_GATE_ROOT");
+  addOpt("--index-base", "STAGE_GATE_INDEX_BASE");
+  addOpt("--record", "STAGE_GATE_RECORD");
+  addOpt("--record-sha256-out", "STAGE_GATE_RECORD_SHA256_OUT");
+  addOpt("--expected-record-sha256", "STAGE_GATE_EXPECTED_RECORD_SHA256");
+  addOpt("--artifact-dir", "STAGE_GATE_ARTIFACT_DIR");
+  addOpt("--manifest", "STAGE_GATE_MANIFEST");
+  addBool("--self-test", "STAGE_GATE_SELF_TEST");
+  addBool("--keep-work", "STAGE_GATE_KEEP_WORK");
+  return args;
+}
+
+function printUsage(): void {
+  console.log(
+    "Usage:\n" +
+      "  stage-gate gate [--root DIR] [--index-base URL] [--record PATH] [--record-sha256-out PATH] [--self-test] [--keep-work]\n" +
+      "  stage-gate state --manifest PATH --artifact-dir DIR [--index-base URL]\n" +
+      "  stage-gate preflight --record PATH --expected-record-sha256 HEX --artifact-dir DIR [--root DIR] [--index-base URL]",
+  );
+}
+
+class CliError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "CliError";
+  }
+}
+
+function parseCli(argv: string[]): ParsedCommand | "help" {
+  if (argv.length === 0) {
+    throw new CliError("the following arguments are required: command");
+  }
+  const first = argv[0]!;
+  if (first === "-h" || first === "--help") {
+    return "help";
+  }
+  if (first !== "gate" && first !== "state" && first !== "preflight") {
+    throw new CliError(
+      `argument command: invalid choice: '${first}' (choose from 'gate', 'state', 'preflight')`,
+    );
+  }
+
+  let root: string = DEFAULT_ROOT;
+  let indexBase: string = INDEX_BASE;
+  let record: string | null = null;
+  let recordSha256Out: string | null = null;
+  let selfTest = false;
+  let keepWork = false;
+  let manifest: string | null = null;
+  let artifactDir: string | null = null;
+  let expectedRecordSha256: string | null = null;
+
+  const takeValue = (i: number, flag: string): string => {
+    if (i + 1 >= argv.length) {
+      throw new CliError(`argument ${flag}: expected one argument`);
+    }
+    return argv[i + 1]!;
+  };
+
+  for (let i = 1; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (token === "-h" || token === "--help") {
+      return "help";
+    }
+    if (first === "gate") {
+      if (token === "--root") {
+        root = takeValue(i, token);
+        i += 1;
+      } else if (token === "--index-base") {
+        indexBase = takeValue(i, token);
+        i += 1;
+      } else if (token === "--record") {
+        record = takeValue(i, token);
+        i += 1;
+      } else if (token === "--record-sha256-out") {
+        recordSha256Out = takeValue(i, token);
+        i += 1;
+      } else if (token === "--self-test") {
+        selfTest = true;
+      } else if (token === "--keep-work") {
+        keepWork = true;
+      } else {
+        throw new CliError(`unrecognized arguments: ${token}`);
+      }
+    } else if (first === "state") {
+      if (token === "--manifest") {
+        manifest = takeValue(i, token);
+        i += 1;
+      } else if (token === "--artifact-dir") {
+        artifactDir = takeValue(i, token);
+        i += 1;
+      } else if (token === "--index-base") {
+        indexBase = takeValue(i, token);
+        i += 1;
+      } else {
+        throw new CliError(`unrecognized arguments: ${token}`);
+      }
+    } else {
+      if (token === "--root") {
+        root = takeValue(i, token);
+        i += 1;
+      } else if (token === "--record") {
+        record = takeValue(i, token);
+        i += 1;
+      } else if (token === "--expected-record-sha256") {
+        expectedRecordSha256 = takeValue(i, token);
+        i += 1;
+      } else if (token === "--artifact-dir") {
+        artifactDir = takeValue(i, token);
+        i += 1;
+      } else if (token === "--index-base") {
+        indexBase = takeValue(i, token);
+        i += 1;
+      } else {
+        throw new CliError(`unrecognized arguments: ${token}`);
+      }
+    }
+  }
+
+  const normalizedBase = indexBase.replace(/\/+$/, "") + "/";
+
+  if (first === "gate") {
+    return {
+      command: "gate",
+      root,
+      indexBase: normalizedBase,
+      record,
+      recordSha256Out,
+      selfTest,
+      keepWork,
+    };
+  }
+  if (first === "state") {
+    if (!manifest) {
+      throw new CliError("the following arguments are required: --manifest");
+    }
+    if (!artifactDir) {
+      throw new CliError("the following arguments are required: --artifact-dir");
+    }
+    return {
+      command: "state",
+      manifest,
+      artifactDir,
+      indexBase: normalizedBase,
+    };
+  }
+  if (!record) {
+    throw new CliError("the following arguments are required: --record");
+  }
+  if (!expectedRecordSha256) {
+    throw new CliError("the following arguments are required: --expected-record-sha256");
+  }
+  if (!artifactDir) {
+    throw new CliError("the following arguments are required: --artifact-dir");
+  }
+  return {
+    command: "preflight",
+    root,
+    record,
+    expectedRecordSha256,
+    artifactDir,
+    indexBase: normalizedBase,
+  };
+}
+
+function main(argv: string[]): number {
+  let parsed: ParsedCommand | "help";
+  try {
+    parsed = parseCli(argv);
+  } catch (err) {
+    if (err instanceof CliError) {
+      process.stderr.write(`usage error: ${err.message}\n`);
+      return 2;
+    }
+    throw err;
+  }
+
+  if (parsed === "help") {
+    printUsage();
+    return 0;
+  }
+
+  try {
+    if (parsed.command === "gate") {
+      const root = path.resolve(parsed.root);
+      const recordPath =
+        parsed.record === null
+          ? path.join(targetDir(root), "package", RECORD_FILENAME)
+          : resolveFrom(root, parsed.record);
+      const shaOut =
+        parsed.recordSha256Out === null
+          ? null
+          : resolveFrom(root, parsed.recordSha256Out);
+      gateRelease(root, parsed.indexBase, {
+        record: recordPath,
+        recordSha256Out: shaOut,
+        selfTest: parsed.selfTest,
+        keepWork: parsed.keepWork,
+      });
+    } else if (parsed.command === "state") {
+      console.log(artifactState(parsed.manifest, parsed.artifactDir, parsed.indexBase));
+    } else {
+      const root = path.resolve(parsed.root);
+      preflightRelease(
+        root,
+        resolveFrom(root, parsed.record),
+        resolveFrom(root, parsed.artifactDir),
+        parsed.indexBase,
+        parsed.expectedRecordSha256,
+      );
+    }
+  } catch (err) {
+    if (err instanceof GateError) {
+      process.stderr.write(`error: ${err.message}\n`);
+      if (parsed.command === "preflight") {
+        process.stderr.write("Nothing was published.\n");
+      }
+      return 1;
+    }
+    throw err;
+  }
+  return 0;
+}
+
+// --------------------------------------------------------------------------
+// gate
+// --------------------------------------------------------------------------
+
+export interface GateOptions {
+  record: string;
+  recordSha256Out: string | null;
+  selfTest: boolean;
+  keepWork: boolean;
+}
+
+export function gateRelease(root: string, indexBase: string, options: GateOptions): void {
+  requireRepository(root);
+  const target = targetDir(root);
+  ensureDirectory(target, root, "Cargo target directory");
+  const work = ownedTempDir(target, WORK_PREFIX, root, "release gate work directory");
+  console.log(`staging registry in ${work}`);
+
+  let failed = false;
+  try {
+    run(["cargo", "fetch", "--locked"], root);
+
+    const registry = path.join(work, "registry");
+    fs.mkdirSync(path.join(registry, "index"), { recursive: true });
+    const staged = stageLocked(registry, path.join(registry, "index"), root, indexBase);
+    console.log(`staged ${staged} locked dependencies`);
+
+    const configPath = path.join(work, "cargo-config.toml");
+    fs.writeFileSync(configPath, sourceConfig(registry), "utf-8");
+
+    const commit = gitHead(root);
+    const artifacts: ArtifactInput[] = [];
+
+    for (const directory of MEMBERS) {
+      const { name, version } = manifestIdentity(path.join(root, directory, "Cargo.toml"));
+      console.log(`\n== ${name} ${version}`);
+      console.log(`   package and verify against the staged registry (${directory}/)`);
+
+      run(
+        [
+          "cargo",
+          "package",
+          "--package",
+          name,
+          "--locked",
+          "--offline",
+          "--config",
+          configPath,
+        ],
+        root,
+      );
+
+      const artifact = path.join(target, "package", `${name}-${version}.crate`);
+      if (!isRegularFile(artifact)) {
+        throw new GateError(
+          `cargo package did not leave ${artifact}; the artifact this checkout built cannot be inspected`,
+        );
+      }
+      const digest = sha256File(artifact);
+      verifyArtifactProvenance(artifact, name, version, commit);
+      stageArtifact(
+        registry,
+        path.join(registry, "index"),
+        path.join(work, "unpack"),
+        artifact,
+        name,
+        version,
+      );
+      console.log(`   staged ${path.basename(artifact)} sha256 ${digest}`);
+      artifacts.push({ name, version, artifact, digest });
+    }
+
+    console.log(
+      "\ngate passed: every member packages and verifies against the " +
+        "candidate artifacts. Nothing was published and no registry token " +
+        "was read.",
+    );
+
+    const value = buildRecord(root, artifacts, commit);
+    const recordDigest = writeRecord(options.record, value);
+    if (!recordsEqual(readRecord(options.record), value)) {
+      throw new GateError(
+        `${options.record} did not read back as the captures the gate just ` +
+          "verified; refusing to leave a record preflight could misread",
+      );
+    }
+    console.log(`captured digests for ${value.members.length} members in ${options.record}`);
+    console.log(`record sha256: ${recordDigest}`);
+    if (options.recordSha256Out !== null) {
+      writeRecordDigest(options.recordSha256Out, recordDigest);
+      console.log(`record sha256 written to ${options.recordSha256Out}`);
+    }
+
+    if (options.selfTest) {
+      selfCheck(root, work, artifacts, indexBase, options.record);
+    }
+  } catch (err) {
+    failed = true;
+    process.stderr.write(`gate work kept at ${work}\n`);
+    throw err;
+  } finally {
+    if (!failed) {
+      if (options.keepWork) {
+        console.log(`gate work kept at ${work}`);
+      } else {
+        removeOwnedQuietly(work, target);
+      }
+    }
+  }
+}
+
+// --------------------------------------------------------------------------
+// the gate record: durable, machine-readable captures
+// --------------------------------------------------------------------------
+
+export function buildRecord(
+  root: string,
+  artifacts: ArtifactInput[],
+  commitOverride?: string,
+): ReleaseRecord {
+  if (artifacts.length !== MEMBERS.length) {
+    throw new GateError(
+      `the gate verified ${artifacts.length} artifacts but the workspace has ` +
+        `${MEMBERS.length} members; refusing to write an incomplete record`,
+    );
+  }
+
+  const commit = commitOverride || gitHead(root);
+  const clean = gitStatus(root) === "";
+  if (!clean) {
+    process.stderr.write(
+      "warning: the checkout has uncommitted changes. The record names " +
+        `commit ${commit}, but preflight will reject it until the tree is ` +
+        "clean; do not release from this record.\n",
+    );
+  }
+
+  const members: ArtifactRecord[] = [];
+  for (let i = 0; i < MEMBERS.length; i++) {
+    const directory = MEMBERS[i]!;
+    const { name, version, artifact, digest } = artifacts[i]!;
+    verifyArtifactProvenance(artifact, name, version, commit);
+    const manifest = path.join(root, directory, "Cargo.toml");
+    const { name: manifestName, version: manifestVersion } = manifestIdentity(manifest);
+    if (manifestName !== name || manifestVersion !== version) {
+      throw new GateError(
+        `the artifact ${path.basename(artifact)} claims ${name} ${version}, but ` +
+          `${manifest} says ${manifestName} ${manifestVersion}. The gate ` +
+          "must not write a record that mixes two versions.",
+      );
+    }
+    const expectedName = `${name}-${version}.crate`;
+    if (path.basename(artifact) !== expectedName) {
+      throw new GateError(
+        `the artifact ${path.basename(artifact)} is not named ${expectedName}; the ` +
+          "record would not name the file preflight should verify",
+      );
+    }
+    members.push({
+      name,
+      version,
+      artifact: path.basename(artifact),
+      sha256: digest,
+      manifest: relativePath(root, manifest),
+      manifest_sha256: sha256File(manifest),
+    });
+  }
+  return { commit, clean, members };
+}
+
+function sortKeysDeep(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(sortKeysDeep);
+  }
+  if (typeof value === "object" && value !== null) {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      sorted[key] = sortKeysDeep((value as Record<string, unknown>)[key]);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+export function serializeRecord(record: ReleaseRecord): Buffer {
+  const document = sortKeysDeep({
+    format: RECORD_FORMAT,
+    commit: record.commit,
+    clean: record.clean,
+    members: record.members.map((member) => ({
+      name: member.name,
+      version: member.version,
+      artifact: member.artifact,
+      sha256: member.sha256,
+      manifest: member.manifest,
+      manifest_sha256: member.manifest_sha256,
+    })),
+  });
+  return Buffer.from(JSON.stringify(document, null, 2) + "\n", "utf-8");
+}
+
+export function writeRecord(filePath: string, record: ReleaseRecord): string {
+  if (isSymlink(filePath)) {
+    throw new GateError(`refusing to write the gate record through the symbolic link ${filePath}`);
+  }
+  const data = serializeRecord(record);
+  const digest = sha256Buffer(data);
+  const parent = path.dirname(filePath);
+  fs.mkdirSync(parent, { recursive: true });
+  const tempPath = path.join(
+    parent,
+    `.${path.basename(filePath)}.${process.pid}.${crypto.randomBytes(6).toString("hex")}`,
+  );
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(tempPath, "wx", 0o600);
+    let offset = 0;
+    while (offset < data.length) {
+      const written = fs.writeSync(fd, data, offset, data.length - offset);
+      offset += written;
+    }
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tempPath, filePath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close error during cleanup
+      }
+    }
+    try {
+      if (fs.existsSync(tempPath)) {
+        fs.unlinkSync(tempPath);
+      }
+    } catch {
+      // ignore unlink error during cleanup
+    }
+    throw err;
+  }
+
+  try {
+    const dirFd = fs.openSync(parent, "r");
+    try {
+      fs.fsyncSync(dirFd);
+    } catch {
+      // Some platforms do not fsync directories. The file is already synced.
+    } finally {
+      fs.closeSync(dirFd);
+    }
+  } catch {
+    // Ignore directory open errors on platforms that disallow it.
+  }
+  return digest;
+}
+
+export function writeRecordDigest(filePath: string, digest: string): void {
+  if (!isDigest(digest)) {
+    throw new GateError(`refusing to write invalid record digest ${JSON.stringify(digest)}`);
+  }
+  if (isSymlink(filePath)) {
+    throw new GateError(`refusing to write the record digest through the symbolic link ${filePath}`);
+  }
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, digest + "\n", "utf-8");
+}
+
+let recordSwapHook: ((recordPath: string) => void) | null = null;
+
+export function setRecordSwapHook(hook: ((recordPath: string) => void) | null): void {
+  recordSwapHook = hook;
+}
+
+export function readRecordBytes(filePath: string): Buffer {
+  if (isSymlink(filePath)) {
+    throw new GateError(`${filePath} is a symbolic link; a gate record must be a real file`);
+  }
+  if (!isRegularFile(filePath)) {
+    throw new GateError(
+      `${filePath} is missing. preflight consumes the gate record; run ` +
+        "`stage-gate gate --record PATH` first. It will not re-hash the " +
+        "artifacts and call that a capture.",
+    );
+  }
+  try {
+    return fs.readFileSync(filePath);
+  } catch (err) {
+    throw new GateError(`${filePath} is not a readable gate record: ${err}`);
+  }
+}
+
+export function readRecord(filePath: string): ReleaseRecord {
+  return parseRecord(filePath, readRecordBytes(filePath));
+}
+
+export function parseRecord(filePath: string, data: Buffer): ReleaseRecord {
+  let document: unknown;
+  try {
+    document = JSON.parse(data.toString("utf-8"));
+  } catch (err) {
+    throw new GateError(`${filePath} is not a readable gate record: ${err}`);
+  }
+  if (!isPlainObject(document)) {
+    throw new GateError(`${filePath} is not a JSON object`);
+  }
+  const docKeys = Object.keys(document).sort();
+  if (!setsEqual(new Set(docKeys), RECORD_KEYS)) {
+    throw new GateError(
+      `${filePath} has keys ${JSON.stringify(docKeys)}; expected ${JSON.stringify([...RECORD_KEYS].sort())}`,
+    );
+  }
+  if (document["format"] !== RECORD_FORMAT) {
+    throw new GateError(
+      `${filePath} is format ${JSON.stringify(document["format"])}; this program reads format ` +
+        `${RECORD_FORMAT}. Re-run the gate.`,
+    );
+  }
+  const commit = document["commit"];
+  if (typeof commit !== "string" || !isCommit(commit)) {
+    throw new GateError(`${filePath} has no valid commit: ${JSON.stringify(commit)}`);
+  }
+  const clean = document["clean"];
+  if (typeof clean !== "boolean") {
+    throw new GateError(`${filePath} has no boolean clean flag: ${JSON.stringify(clean)}`);
+  }
+  const entries = document["members"];
+  if (!Array.isArray(entries) || entries.length === 0) {
+    throw new GateError(`${filePath} has no members list`);
+  }
+
+  const members: ArtifactRecord[] = [];
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index];
+    if (!isPlainObject(entry)) {
+      throw new GateError(`${filePath} member ${index} is not a JSON object`);
+    }
+    const entryKeys = Object.keys(entry).sort();
+    if (!setsEqual(new Set(entryKeys), RECORD_MEMBER_KEYS)) {
+      throw new GateError(
+        `${filePath} member ${index} has keys ${JSON.stringify(entryKeys)}; expected ` +
+          `${JSON.stringify([...RECORD_MEMBER_KEYS].sort())}`,
+      );
+    }
+    for (const key of ["name", "version", "artifact", "manifest"] as const) {
+      const value = entry[key];
+      if (typeof value !== "string" || !value) {
+        throw new GateError(`${filePath} member ${index} has no ${key}`);
+      }
+    }
+    for (const key of ["sha256", "manifest_sha256"] as const) {
+      const value = entry[key];
+      if (typeof value !== "string" || !isDigest(value)) {
+        throw new GateError(
+          `${filePath} member ${entry["name"]} has no valid ${key}: ${JSON.stringify(value)}`,
+        );
+      }
+    }
+    const artifact = entry["artifact"] as string;
+    if (path.basename(artifact) !== artifact || artifact.includes("/") || artifact.includes("\\")) {
+      throw new GateError(
+        `${filePath} member ${entry["name"]} artifact ${JSON.stringify(artifact)} is not a plain filename`,
+      );
+    }
+    members.push({
+      name: entry["name"] as string,
+      version: entry["version"] as string,
+      artifact,
+      sha256: entry["sha256"] as string,
+      manifest: entry["manifest"] as string,
+      manifest_sha256: entry["manifest_sha256"] as string,
+    });
+  }
+
+  const names = members.map((m) => m.name);
+  if (new Set(names).size !== names.length) {
+    throw new GateError(`${filePath} lists a member more than once: ${JSON.stringify(names)}`);
+  }
+  return { commit, clean, members };
+}
+
+export function recordsEqual(a: ReleaseRecord, b: ReleaseRecord): boolean {
+  if (a.commit !== b.commit || a.clean !== b.clean || a.members.length !== b.members.length) {
+    return false;
+  }
+  for (let i = 0; i < a.members.length; i++) {
+    const ma = a.members[i]!;
+    const mb = b.members[i]!;
+    if (
+      ma.name !== mb.name ||
+      ma.version !== mb.version ||
+      ma.artifact !== mb.artifact ||
+      ma.sha256 !== mb.sha256 ||
+      ma.manifest !== mb.manifest ||
+      ma.manifest_sha256 !== mb.manifest_sha256
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function validateCommit(root: string, record: ReleaseRecord): void {
+  const current = gitHead(root);
+  if (record.commit !== current) {
+    throw new GateError(
+      `the gate record is stale: it captured commit ${record.commit}, but ` +
+        `${root} is at ${current}. Re-run \`stage-gate gate\` on the commit ` +
+        "being released. preflight will not re-hash the artifacts and treat " +
+        "the new bytes as the capture.",
+    );
+  }
+  if (!record.clean) {
+    throw new GateError(
+      "the gate record was written from a dirty checkout at commit " +
+        `${record.commit}. It cannot describe a tag. Re-run the gate from a ` +
+        "clean checkout of the tag.",
+    );
+  }
+}
+
+export function validateManifests(root: string, record: ReleaseRecord): void {
+  if (record.members.length !== MEMBERS.length) {
+    throw new GateError(
+      `the gate record lists ${record.members.length} members, but this ` +
+        `workspace has ${MEMBERS.length}. Re-run the gate on this checkout.`,
+    );
+  }
+
+  for (let index = 0; index < MEMBERS.length; index++) {
+    const directory = MEMBERS[index]!;
+    const manifest = path.join(root, directory, "Cargo.toml");
+    const { name, version } = manifestIdentity(manifest);
+    const member = record.members[index]!;
+    const expectedManifest = relativePath(root, manifest);
+    if (member.manifest !== expectedManifest) {
+      throw new GateError(
+        `the gate record member ${index} names the manifest ` +
+          `${JSON.stringify(member.manifest)}, but workspace member ${directory}/ is ` +
+          `${JSON.stringify(expectedManifest)}. The record is from another tree.`,
+      );
+    }
+    if (member.name !== name || member.version !== version) {
+      throw new GateError(
+        `the gate record says ${member.name} ${member.version}, but ` +
+          `${manifest} says ${name} ${version}. The manifest changed after ` +
+          "the gate ran; the recorded artifact is not this crate.",
+      );
+    }
+    const actual = sha256File(manifest);
+    if (actual !== member.manifest_sha256) {
+      throw new GateError(
+        `${manifest} hashes to ${actual}, but the gate record captured ` +
+          `${member.manifest_sha256}. The manifest changed after the gate ` +
+          "verified it; re-run the gate from the checkout being released.",
+      );
+    }
+  }
+}
+
+export function validateCheckout(root: string, record: ReleaseRecord): void {
+  const status = gitStatus(root);
+  if (status) {
+    const lines = status.split(/\r?\n/).filter((l) => l.length > 0);
+    throw new GateError(
+      "the checkout has changed since the gate ran:\n  " +
+        lines.join("\n  ") +
+        "\nThe record describes a clean checkout of " +
+        `${record.commit}. Commit or discard these changes and re-run the gate.`,
+    );
+  }
+}
+
+export function verifyRecordArtifacts(record: ReleaseRecord, artifactDir: string): Capture[] {
+  const captures: Capture[] = [];
+  for (const member of record.members) {
+    const expected = `${member.name}-${member.version}.crate`;
+    if (member.artifact !== expected) {
+      throw new GateError(
+        `the gate record lists artifact ${JSON.stringify(member.artifact)} for ` +
+          `${member.name} ${member.version}, expected ${JSON.stringify(expected)}`,
+      );
+    }
+    const filePath = path.join(artifactDir, member.artifact);
+    if (!isRegularFile(filePath)) {
+      throw new GateError(
+        `${filePath} is missing. The gate recorded ${member.name} ` +
+          `${member.version} at sha256 ${member.sha256}; preflight reports ` +
+          "only on artifacts that still exist. Re-run `stage-gate gate` " +
+          "from a clean checkout of the tag.",
+      );
+    }
+    const current = sha256File(filePath);
+    if (current !== member.sha256) {
+      throw new GateError(
+        `${filePath} hashes to ${current}, but the gate recorded ` +
+          `${member.sha256} for ${member.name} ${member.version}. The ` +
+          "artifact changed after the gate verified it; the recorded digest " +
+          "no longer describes that file. Refusing to re-hash it into a new " +
+          "reference. Re-run `stage-gate gate` from a clean checkout of " +
+          "the tag.",
+      );
+    }
+    captures.push({
+      name: member.name,
+      version: member.version,
+      path: filePath,
+      digest: member.sha256,
+    });
+  }
+  return captures;
+}
+
+export function verifyRecordBytes(filePath: string, data: Buffer, expected: string): void {
+  if (!isDigest(expected)) {
+    throw new GateError(
+      `--expected-record-sha256 ${JSON.stringify(expected)} is not a 64-character ` +
+        "lowercase SHA-256 digest. Pass the exact value the gate printed " +
+        "when it wrote the record.",
+    );
+  }
+  const actual = sha256Buffer(data);
+  if (actual !== expected) {
+    throw new GateError(
+      `the gate record ${filePath} hashes to ${actual}, not the digest ` +
+        `${expected} captured when the gate wrote it. The record changed ` +
+        "after the gate ran, so preflight will not parse it or ask the " +
+        "registry anything. Re-run the gate and use the digest that run " +
+        "printed (in CI, the gate step's output).",
+    );
+  }
+}
+
+export function readCheckedRecord(filePath: string, expected: string): ReleaseRecord {
+  const data = readRecordBytes(filePath);
+  verifyRecordBytes(filePath, data, expected);
+  if (recordSwapHook !== null) {
+    recordSwapHook(filePath);
+  }
+  return parseRecord(filePath, data);
+}
+
+export function consumeRecord(
+  root: string,
+  recordPath: string,
+  artifactDir: string,
+  expectedRecordSha256: string,
+): [ReleaseRecord, Capture[]] {
+  const record = readCheckedRecord(recordPath, expectedRecordSha256);
+  validateCommit(root, record);
+  validateManifests(root, record);
+  validateCheckout(root, record);
+  const captures = verifyRecordArtifacts(record, artifactDir);
+  return [record, captures];
+}
+
+export function recheckRecord(
+  root: string,
+  recordPath: string,
+  record: ReleaseRecord,
+  artifactDir: string,
+  expectedRecordSha256: string,
+): void {
+  const current = readCheckedRecord(recordPath, expectedRecordSha256);
+  if (!recordsEqual(current, record)) {
+    throw new GateError(
+      `the gate record ${recordPath} changed while preflight was running. ` +
+        "Nothing was published; re-run the gate and preflight.",
+    );
+  }
+  validateCommit(root, current);
+  validateManifests(root, current);
+  validateCheckout(root, current);
+  verifyRecordArtifacts(current, artifactDir);
+}
+
+export function relativePath(root: string, filePath: string): string {
+  const resolvedRoot = fs.realpathSync(root);
+  const resolvedPath = fs.realpathSync(filePath);
+  if (isRelativeTo(resolvedPath, resolvedRoot)) {
+    return path.relative(resolvedRoot, resolvedPath).split(path.sep).join("/");
+  }
+  return resolvedPath.split(path.sep).join("/");
+}
+
+export function isDigest(value: string): boolean {
+  return /^[0-9a-f]{64}$/.test(value);
+}
+
+export function isCommit(value: string): boolean {
+  return /^[0-9a-f]{40}$/.test(value) || /^[0-9a-f]{64}$/.test(value);
+}
+
+export function gitOutput(root: string, ...args: string[]): string {
+  const result = spawnSync("git", ["-C", root, ...args], { encoding: "utf-8" });
+  if (result.status !== 0) {
+    const detail = (result.stderr || result.stdout || "").trim();
+    throw new GateError(
+      `\`git -C ${root} ${args.join(" ")}\` exited ${result.status}: ${detail}. ` +
+        "The gate record names the commit it describes, so a release must run in a Git checkout.",
+    );
+  }
+  return result.stdout.trim();
+}
+
+export function gitHead(root: string): string {
+  const commit = gitOutput(root, "rev-parse", "HEAD");
+  if (!isCommit(commit)) {
+    throw new GateError(`${root} did not report a commit: ${JSON.stringify(commit)}`);
+  }
+  return commit;
+}
+
+export function gitStatus(root: string): string {
+  return gitOutput(root, "status", "--porcelain", "--untracked-files=normal");
+}
+
+// --------------------------------------------------------------------------
+// tar.gz archive reading & restamping
+// --------------------------------------------------------------------------
+
+interface TarEntry {
+  name: string;
+  typeflag: string;
+  data: Buffer;
+  headerOffset: number;
+  nextOffset: number;
+}
+
+function readNullTerm(buf: Buffer, start: number, len: number): string {
+  let end = start;
+  const max = start + len;
+  while (end < max && buf[end] !== 0) {
+    end += 1;
+  }
+  return buf.subarray(start, end).toString("utf-8");
+}
+
+function parseTarSize(buf: Buffer, start: number, len: number): number {
+  const first = buf[start]!;
+  if ((first & 0x80) !== 0) {
+    let val = 0;
+    for (let i = start + 1; i < start + len; i++) {
+      val = val * 256 + buf[i]!;
+    }
+    return val;
+  }
+  const str = readNullTerm(buf, start, len).trim();
+  if (!str) {
+    return 0;
+  }
+  const parsed = Number.parseInt(str, 8);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw new Error(`invalid tar size: ${JSON.stringify(str)}`);
+  }
+  return parsed;
+}
+
+function parsePaxRecords(data: Buffer): Record<string, string> {
+  const text = data.toString("utf-8");
+  const records: Record<string, string> = {};
+  let pos = 0;
+  while (pos < text.length) {
+    const space = text.indexOf(" ", pos);
+    if (space === -1) {
+      break;
+    }
+    const len = Number.parseInt(text.slice(pos, space), 10);
+    if (!Number.isFinite(len) || len <= 0) {
+      break;
+    }
+    const record = text.slice(space + 1, pos + len);
+    const trimmed = record.endsWith("\n") ? record.slice(0, -1) : record;
+    const eq = trimmed.indexOf("=");
+    if (eq !== -1) {
+      records[trimmed.slice(0, eq)] = trimmed.slice(eq + 1);
+    }
+    pos += len;
+  }
+  return records;
+}
+
+function readTarEntriesFromBuffer(raw: Buffer): TarEntry[] {
+  const entries: TarEntry[] = [];
+  let offset = 0;
+  let gnuLongName: string | null = null;
+  let paxPath: string | null = null;
+  let paxSize: number | null = null;
+
+  while (offset + 512 <= raw.length) {
+    const header = raw.subarray(offset, offset + 512);
+    let allZero = true;
+    for (let i = 0; i < 512; i++) {
+      if (header[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) {
+      break;
+    }
+
+    const nameField = readNullTerm(header, 0, 100);
+    const prefixField = readNullTerm(header, 345, 155);
+    const typeflag = String.fromCharCode(header[156]!);
+    const size = paxSize !== null ? paxSize : parseTarSize(header, 124, 12);
+    const dataStart = offset + 512;
+    const dataEnd = dataStart + size;
+    const nextOffset = dataStart + Math.ceil(size / 512) * 512;
+    if (dataEnd > raw.length || nextOffset > raw.length) {
+      throw new Error("truncated tar archive");
+    }
+    const data = raw.subarray(dataStart, dataEnd);
+
+    if (typeflag === "L") {
+      gnuLongName = data.toString("utf-8").replace(/\0+$/, "");
+      offset = nextOffset;
+      continue;
+    }
+    if (typeflag === "x") {
+      const pax = parsePaxRecords(data);
+      if (pax["path"] !== undefined) {
+        paxPath = pax["path"];
+      }
+      if (pax["size"] !== undefined) {
+        const s = Number.parseInt(pax["size"], 10);
+        if (Number.isFinite(s) && s >= 0) {
+          paxSize = s;
+        }
+      }
+      offset = nextOffset;
+      continue;
+    }
+    if (typeflag === "g") {
+      offset = nextOffset;
+      continue;
+    }
+
+    const rawName = prefixField ? `${prefixField}/${nameField}` : nameField;
+    const name = paxPath ?? gnuLongName ?? rawName;
+    gnuLongName = null;
+    paxPath = null;
+    paxSize = null;
+
+    entries.push({
+      name,
+      typeflag,
+      data,
+      headerOffset: offset,
+      nextOffset,
+    });
+    offset = nextOffset;
+  }
+
+  return entries;
+}
+
+export function artifactProvenance(
+  artifact: string,
+  name: string,
+  version: string,
+): [string, boolean] {
+  const member = `${name}-${version}/.cargo_vcs_info.json`;
+  let document: unknown;
+  try {
+    const raw = zlib.gunzipSync(fs.readFileSync(artifact));
+    const entries = readTarEntriesFromBuffer(raw);
+    const found = entries.find((e) => e.name === member);
+    if (!found || (found.typeflag !== "0" && found.typeflag !== "\0")) {
+      throw new GateError(
+        `${artifact} has no ${member}. cargo package did not stamp the ` +
+          "commit, so these bytes cannot be tied to the checkout.",
+      );
+    }
+    document = JSON.parse(found.data.toString("utf-8"));
+  } catch (err) {
+    if (err instanceof GateError) {
+      throw err;
+    }
+    throw new GateError(`${artifact} is not a readable crate archive: ${err}`);
+  }
+
+  const git = isPlainObject(document) ? document["git"] : null;
+  if (!isPlainObject(git)) {
+    throw new GateError(`${artifact} has no git information in ${member}`);
+  }
+  const commit = git["sha1"];
+  const dirty = git["dirty"] ?? false;
+  if (typeof commit !== "string" || !isCommit(commit)) {
+    throw new GateError(`${artifact} has no valid commit in ${member}: ${JSON.stringify(commit)}`);
+  }
+  if (typeof dirty !== "boolean") {
+    throw new GateError(
+      `${artifact} has a non-boolean dirty flag in ${member}: ${JSON.stringify(dirty)}`,
+    );
+  }
+  return [commit, dirty];
+}
+
+export function verifyArtifactProvenance(
+  artifact: string,
+  name: string,
+  version: string,
+  commit: string,
+): void {
+  const [packagedCommit, packagedDirty] = artifactProvenance(artifact, name, version);
+  if (packagedCommit !== commit) {
+    throw new GateError(
+      `${path.basename(artifact)} was packaged from commit ${packagedCommit}, ` +
+        `but the gate is recording ${commit}. The artifact and the record ` +
+        "would name different commits; refusing to write it.",
+    );
+  }
+  if (packagedDirty) {
+    throw new GateError(
+      `${path.basename(artifact)} was packaged from a dirty tree: its ` +
+        ".cargo_vcs_info.json says dirty=true. A clean checkout now does not " +
+        "change those bytes. Commit or discard the changes and re-run the " +
+        "gate from a clean checkout; a package stamped dirty is not " +
+        "releasable.",
+    );
+  }
+}
+
+export function restampCrate(
+  source: string,
+  destination: string,
+  name: string,
+  version: string,
+  commit: string,
+  dirty: boolean,
+): void {
+  const stamp = `${name}-${version}/.cargo_vcs_info.json`;
+  const payload = Buffer.from(
+    JSON.stringify({ pkg_schema_version: 1, git: { sha1: commit, dirty } }),
+    "utf-8",
+  );
+  const raw = zlib.gunzipSync(fs.readFileSync(source));
+  const entries = readTarEntriesFromBuffer(raw);
+  const chunks: Buffer[] = [];
+
+  for (const entry of entries) {
+    if (entry.name === stamp) {
+      const header = Buffer.from(raw.subarray(entry.headerOffset, entry.headerOffset + 512));
+      const sizeStr = payload.length.toString(8).padStart(11, "0") + "\0";
+      Buffer.from(sizeStr, "ascii").copy(header, 124);
+      header.fill(0x20, 148, 156);
+      let checksum = 0;
+      for (let i = 0; i < 512; i++) {
+        checksum += header[i]!;
+      }
+      const sumStr = checksum.toString(8).padStart(6, "0") + "\0 ";
+      Buffer.from(sumStr, "ascii").copy(header, 148);
+      chunks.push(header);
+      chunks.push(payload);
+      const pad = (512 - (payload.length % 512)) % 512;
+      if (pad > 0) {
+        chunks.push(Buffer.alloc(pad));
+      }
+    } else {
+      chunks.push(raw.subarray(entry.headerOffset, entry.nextOffset));
+    }
+  }
+  chunks.push(Buffer.alloc(1024));
+  const tarBuf = Buffer.concat(chunks);
+  fs.writeFileSync(destination, zlib.gzipSync(tarBuf));
+}
+
+export function stageLocked(
+  registry: string,
+  indexRoot: string,
+  root: string,
+  indexBase: string,
+): number {
+  const lock = parseToml(fs.readFileSync(path.join(root, "Cargo.lock"), "utf-8"));
+  const cacheRoot = path.join(cargoHome(), "registry", "cache");
+  const cacheDirs = fs.existsSync(cacheRoot)
+    ? fs
+        .readdirSync(cacheRoot)
+        .sort()
+        .map((d) => path.join(cacheRoot, d))
+        .filter((d) => fs.statSync(d).isDirectory())
+    : [];
+  if (cacheDirs.length === 0) {
+    throw new GateError("no Cargo download cache; `cargo fetch --locked` should have created one");
+  }
+
+  const packages = lock["package"];
+  if (!Array.isArray(packages)) {
+    throw new GateError("Cargo.lock has no [[package]] array");
+  }
+
+  const documents: Record<string, string> = {};
+  let count = 0;
+  for (const rawPkg of packages) {
+    if (!isPlainObject(rawPkg)) {
+      continue;
+    }
+    const source = rawPkg["source"];
+    if (!String(source ?? "").startsWith("registry+")) {
+      continue;
+    }
+    const name = String(rawPkg["name"]);
+    const version = String(rawPkg["version"]);
+    const expected = rawPkg["checksum"];
+    if (typeof expected !== "string" || !expected) {
+      throw new GateError(`${name} ${version} has a registry source but no checksum in Cargo.lock`);
+    }
+
+    const archive = findCached(cacheDirs, name, version);
+    const actual = sha256File(archive);
+    if (actual !== expected) {
+      throw new GateError(
+        `${path.basename(archive)} hashes to ${actual}, Cargo.lock says ${expected}. ` +
+          "The download cache is not the graph the lockfile describes; " +
+          "clear ~/.cargo/registry/cache and retry.",
+      );
+    }
+
+    fs.copyFileSync(archive, path.join(registry, path.basename(archive)));
+
+    if (!(name in documents)) {
+      documents[name] = fetchIndex(name, indexBase);
+    }
+    const line = indexLine(documents[name]!, name, version);
+    if (line === null) {
+      throw new GateError(
+        `${name} ${version} is in Cargo.lock but not in the registry index at ` +
+          `${indexBase}. The lockfile and the registry disagree, so the ` +
+          "release cannot be staged.",
+      );
+    }
+    appendIndex(indexRoot, name, line);
+    count += 1;
+  }
+  return count;
+}
+
+export function stageArtifact(
+  registry: string,
+  indexRoot: string,
+  unpackRoot: string,
+  artifact: string,
+  name: string,
+  version: string,
+): void {
+  fs.copyFileSync(artifact, path.join(registry, path.basename(artifact)));
+
+  const unpack = path.join(unpackRoot, `${name}-${version}`);
+  if (fs.existsSync(unpack) || isSymlink(unpack)) {
+    throw new GateError(
+      `refusing to reuse the unpack directory ${unpack}; a gate run must ` +
+        "own the directory it extracts into",
+    );
+  }
+  fs.mkdirSync(unpack, { recursive: true });
+  extractArchive(artifact, unpack);
+
+  const manifestPath = path.join(unpack, `${name}-${version}`, "Cargo.toml");
+  const entry = indexEntry(
+    name,
+    version,
+    parseToml(fs.readFileSync(manifestPath, "utf-8")),
+    sha256File(artifact),
+  );
+  appendIndex(indexRoot, name, JSON.stringify(entry));
+}
+
+export function extractArchive(archivePath: string, destination: string): void {
+  const raw = zlib.gunzipSync(fs.readFileSync(archivePath));
+  const entries = readTarEntriesFromBuffer(raw);
+  const rootReal = fs.realpathSync(destination);
+  const destAbs = path.resolve(destination);
+
+  for (const entry of entries) {
+    if (entry.typeflag === "1" || entry.typeflag === "2") {
+      throw new GateError(`${entry.name} is a link; refusing to extract it from a crate archive`);
+    }
+    if (
+      !entry.name ||
+      entry.name.startsWith("/") ||
+      entry.name.startsWith("\\") ||
+      entry.name.split(/[\\/]/).includes("..")
+    ) {
+      throw new GateError(`${entry.name} escapes ${destination}; refusing to extract it`);
+    }
+    const resolved = path.resolve(destAbs, entry.name);
+    if (!isRelativeTo(resolved, destAbs)) {
+      throw new GateError(`${entry.name} escapes ${destination}; refusing to extract it`);
+    }
+  }
+
+  for (const entry of entries) {
+    const dest = path.resolve(destAbs, entry.name);
+    const parentReal = fs.existsSync(path.dirname(dest))
+      ? fs.realpathSync(path.dirname(dest))
+      : rootReal;
+    if (!isRelativeTo(parentReal, rootReal)) {
+      throw new GateError(`${entry.name} escapes ${destination}; refusing to extract it`);
+    }
+    if (entry.typeflag === "5") {
+      fs.mkdirSync(dest, { recursive: true });
+    } else if (entry.typeflag === "0" || entry.typeflag === "\0") {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      fs.writeFileSync(dest, entry.data);
+    }
+  }
+}
+
+export function indexEntry(
+  name: string,
+  version: string,
+  manifest: TomlTable,
+  checksum: string,
+): Record<string, unknown> {
+  const pkg = manifest["package"];
+  if (!isPlainObject(pkg)) {
+    throw new GateError(`packaged ${name} ${version} has no [package] table`);
+  }
+
+  const dependencies: Record<string, unknown>[] = [];
+  const tables: ReadonlyArray<readonly [string, string]> = [
+    ["normal", "dependencies"],
+    ["build", "build-dependencies"],
+    ["dev", "dev-dependencies"],
+  ];
+
+  const targets: Array<[string | null, TomlTable]> = [[null, manifest]];
+  const rawTargets = manifest["target"];
+  if (isPlainObject(rawTargets)) {
+    for (const [configuration, table] of Object.entries(rawTargets)) {
+      if (isPlainObject(table)) {
+        targets.push([configuration, table]);
+      }
+    }
+  }
+
+  for (const [configuration, table] of targets) {
+    for (const [kind, key] of tables) {
+      const section = table[key];
+      if (!isPlainObject(section)) {
+        continue;
+      }
+      for (const [dependencyName, spec] of Object.entries(section)) {
+        const list: TomlValue[] = Array.isArray(spec) ? spec : [spec];
+        for (const item of list) {
+          const one: TomlTable = typeof item === "string" ? { version: item } : (item as TomlTable);
+          const requirement = one["version"];
+          if (typeof requirement !== "string" || !requirement) {
+            throw new GateError(
+              `${name} ${version} dependency ${dependencyName} has no ` +
+                "version; a path-only dependency cannot be published",
+            );
+          }
+          const req = /^[0-9]/.test(requirement) ? `^${requirement}` : requirement;
+          const rawFeatures = one["features"];
+          const features = Array.isArray(rawFeatures)
+            ? rawFeatures.map((f) => String(f)).sort()
+            : [];
+          const depEntry: Record<string, unknown> = {
+            name: dependencyName,
+            req,
+            features,
+            optional: Boolean(one["optional"] ?? false),
+            default_features: Boolean(one["default-features"] ?? true),
+            target: configuration,
+            kind,
+          };
+          if ("package" in one) {
+            depEntry["package"] = one["package"];
+          }
+          dependencies.push(depEntry);
+        }
+      }
+    }
+  }
+
+  const entry: Record<string, unknown> = {
+    name,
+    vers: version,
+    deps: dependencies,
+    cksum: checksum,
+    features: isPlainObject(manifest["features"]) ? manifest["features"] : {},
+    yanked: false,
+  };
+  const rustVersion = pkg["rust-version"];
+  if (typeof rustVersion === "string") {
+    entry["rust_version"] = rustVersion;
+  }
+  if ("links" in pkg) {
+    entry["links"] = pkg["links"];
+  }
+  return entry;
+}
+
+// --------------------------------------------------------------------------
+// state: is this version already published, and are the bytes the same?
+// --------------------------------------------------------------------------
+
+export function classifyCapture(
+  capture: Capture,
+  indexBase: string,
+  quiet = false,
+): MemberState {
+  const { name, version, digest: expected } = capture;
+  const line = indexLine(fetchIndex(name, indexBase), name, version);
+  if (line === null) {
+    if (!quiet) {
+      process.stderr.write(
+        `${name} ${version} is not published; the verified ` +
+          `${path.basename(capture.path)} (sha256 ${expected}) is not on crates.io\n`,
+      );
+    }
+    return { name, version, expected, state: ABSENT, published: null, yanked: false };
+  }
+
+  const publishedEntry = JSON.parse(line) as Record<string, unknown>;
+  const published = typeof publishedEntry["cksum"] === "string" ? publishedEntry["cksum"] : null;
+  const yanked = Boolean(publishedEntry["yanked"] ?? false);
+  if (published === expected) {
+    if (yanked) {
+      if (!quiet) {
+        process.stderr.write(
+          `crates.io holds ${name} ${version} at sha256 ${expected}, the ` +
+            "verified artifact, but the version is yanked. A yanked version " +
+            "is not a completed release and cannot be published again.\n",
+        );
+      }
+      return { name, version, expected, state: YANKED, published, yanked: true };
+    }
+    if (!quiet) {
+      process.stderr.write(
+        `crates.io holds ${name} ${version} at sha256 ${expected}, the verified artifact\n`,
+      );
+    }
+    return { name, version, expected, state: IDENTICAL, published, yanked: false };
+  }
+
+  if (!quiet) {
+    const suffix = yanked ? " The published version is also yanked." : "";
+    process.stderr.write(
+      `crates.io holds ${name} ${version} at sha256 ` +
+        `${published || "<no checksum>"}, but the verified artifact hashes to ` +
+        `${expected}.${suffix}\n`,
+    );
+  }
+  return { name, version, expected, state: DIFFERENT, published, yanked };
+}
+
+export function artifactState(manifest: string, artifactDir: string, indexBase: string): string {
+  const { name, version } = manifestIdentity(manifest);
+  const filePath = path.join(artifactDir, `${name}-${version}.crate`);
+  if (!isRegularFile(filePath)) {
+    throw new GateError(
+      `${filePath} is missing. Build it with \`stage-gate gate\` before asking ` +
+        "crates.io about it.",
+    );
+  }
+  const capture: Capture = { name, version, path: filePath, digest: sha256File(filePath) };
+  return classifyCapture(capture, indexBase).state;
+}
+
+export function preflightRelease(
+  root: string,
+  recordPath: string,
+  artifactDir: string,
+  indexBase: string,
+  expectedRecordSha256: string,
+): ReleasePlan {
+  requireRepository(root);
+  const [record, captures] = consumeRecord(
+    root,
+    recordPath,
+    artifactDir,
+    expectedRecordSha256,
+  );
+
+  console.log(
+    `gate record: ${recordPath} (commit ${record.commit}, clean ${String(record.clean).toLowerCase()})`,
+  );
+  console.log("recorded artifacts (sha256 from the gate, compared with the files):");
+  for (const capture of captures) {
+    console.log(`  ${capture.name} ${capture.version}  sha256 ${capture.digest}  (${capture.path})`);
+  }
+
+  const members = captures.map((c) => classifyCapture(c, indexBase, true));
+  const plan = decide(members);
+  const details: Record<string, string> = {
+    [ABSENT]: "not published; a manual publish is required",
+    [IDENTICAL]: "already published at the recorded checksum",
+    [YANKED]: "published at the recorded checksum but yanked",
+    [DIFFERENT]: "published at different bytes",
+  };
+  for (const member of plan.members) {
+    const detail = details[member.state] ?? "unknown";
+    console.log(`${member.name} ${member.version}: ${member.state} (${detail})`);
+  }
+
+  if (plan.blocking.length > 0) {
+    const lines = ["release blocked. Nothing was published:"];
+    for (const reason of plan.blocking) {
+      lines.push(`  - ${reason}`);
+    }
+    lines.push(
+      "This workflow has no publishing step. Fix the crates.io state or bump " +
+        "the version in every member manifest, then run again.",
+    );
+    throw new GateError(lines.join("\n"));
+  }
+
+  const after = captures.map((c) => classifyCapture(c, indexBase, true));
+  const beforeState = JSON.stringify(plan.members.map((m) => [m.state, m.published, m.yanked]));
+  const afterState = JSON.stringify(after.map((m) => [m.state, m.published, m.yanked]));
+  if (beforeState !== afterState) {
+    throw new GateError(
+      "crates.io changed while preflight was running:\n" +
+        `  before: ${beforeState}\n  after:  ${afterState}\n` +
+        "Nothing was published. Re-run the workflow to get a consistent plan.",
+    );
+  }
+
+  recheckRecord(root, recordPath, record, artifactDir, expectedRecordSha256);
+
+  if (plan.pending.length > 0) {
+    printManualPlan(plan);
+  } else {
+    console.log(
+      "plan: nothing to publish. Every member is on crates.io at the recorded digest.",
+    );
+  }
+  return plan;
+}
+
+export function printManualPlan(plan: ReleasePlan): void {
+  console.log(
+    "\npublishing is manual: this program never uploads, never reads a " +
+      "registry token and has no publishing subcommand. system-admin performs " +
+      "the uploads and alone handles CARGO_REGISTRY_TOKEN.",
+  );
+  const pending = new Set(plan.pending);
+  console.log("remaining members, in dependency order:");
+  for (const member of plan.members) {
+    if (!pending.has(member.name)) {
+      continue;
+    }
+    console.log(`  cargo publish --package ${member.name} --locked`);
+    console.log(`    afterwards the published artifact must hash to ${member.expected}`);
+  }
+  console.log(
+    "After each upload, download the .crate from static.crates.io and compare " +
+      "its SHA-256 with the digest above. The core comes first: if its download " +
+      "does not match, stop before uploading the provider. The comparison is " +
+      "after the fact and does not prove which bytes cargo publish sent. " +
+      "RELEASE.md section 'Publishing by hand' has the commands and the " +
+      "spent-version rule.",
+  );
+}
+
+export function decide(members: MemberState[]): ReleasePlan {
+  const blocking: string[] = [];
+  const pending: string[] = [];
+
+  for (const member of members) {
+    if (member.state === ABSENT) {
+      pending.push(member.name);
+    } else if (member.state === IDENTICAL) {
+      continue;
+    } else if (member.state === YANKED) {
+      blocking.push(
+        `${member.name} ${member.version} is published at the recorded ` +
+          "checksum but is yanked. A yanked version is not installable and " +
+          "cannot be published again. If the yank was ours, unyank it on " +
+          "crates.io and re-run; otherwise bump the version.",
+      );
+    } else if (member.state === DIFFERENT) {
+      const suffix = member.yanked ? " It is also yanked." : "";
+      blocking.push(
+        `${member.name} ${member.version} is already published at different ` +
+          "bytes. A crates.io version cannot be replaced: bump the version in " +
+          `every member manifest and release a new tag.${suffix}`,
+      );
+    } else {
+      blocking.push(
+        `${member.name} ${member.version} has the unexpected registry state ` +
+          `${JSON.stringify(member.state)}.`,
+      );
+    }
+  }
+
+  let absent: string | null = null;
+  for (const member of members) {
+    if (member.state === ABSENT) {
+      if (absent === null) {
+        absent = member.name;
+      }
+    } else if (absent !== null) {
+      blocking.push(
+        `${member.name} ${member.version} is published while ${absent} is not. ` +
+          "The group state is inconsistent; nothing may be published until " +
+          "the registry agrees on the group.",
+      );
+    }
+  }
+
+  if (blocking.length > 0) {
+    return { members: [...members], pending: [], blocking };
+  }
+  return { members: [...members], pending, blocking: [] };
+}
+
+// --------------------------------------------------------------------------
+// self-test: the failures this gate exists to catch
+// --------------------------------------------------------------------------
+
+function selfCheck(
+  root: string,
+  work: string,
+  artifacts: ArtifactInput[],
+  indexBase: string,
+  recordPath: string,
+): void {
+  const core = artifacts[0]!;
+  const last = artifacts[artifacts.length - 1]!;
+  const coreName = core.name;
+  const coreVersion = core.version;
+  const coreArtifact = core.artifact;
+  const coreDigest = core.digest;
+  const lastName = last.name;
+  const lastDigest = last.digest;
+
+  console.log("\n== self-test: failure injection");
+
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "stage-gate-outside-"));
+  const previous = process.cwd();
+  try {
+    process.chdir(outside);
+
+    // 1. The pre-fix blocker: the core is not in the registry at all.
+    const missing = copyRegistry(
+      path.join(work, "registry"),
+      path.join(work, "inject-missing-core"),
+    );
+    fs.unlinkSync(path.join(missing, path.basename(coreArtifact)));
+    removeIndex(path.join(missing, "index"), coreName);
+
+    let output = expectFailure(
+      packageCommand(work, lastName, missing),
+      root,
+      `packaging ${lastName} without ${coreName} in the registry`,
+    );
+    assertMessage(output, coreName, "the error names the missing dependency");
+    assertNotMessage(output, "could not find", "the failure injection ran in the repository root");
+    assertNotMessage(output, outside, "the failure injection did not run in the caller's cwd");
+
+    // 2. A version the provider does not require: the group versions drifted.
+    const driftedVersion = bumpMajor(coreVersion);
+    const drifted = copyRegistry(
+      path.join(work, "registry"),
+      path.join(work, "inject-version-drift"),
+    );
+    renameIndexVersion(path.join(drifted, "index"), coreName, coreVersion, driftedVersion);
+    fs.renameSync(
+      path.join(drifted, path.basename(coreArtifact)),
+      path.join(drifted, `${coreName}-${driftedVersion}.crate`),
+    );
+
+    output = expectFailure(
+      packageCommand(work, lastName, drifted),
+      root,
+      `packaging ${lastName} against ${coreName} ${driftedVersion}`,
+    );
+    assertMessage(output, coreName, "the error names the requirement it could not satisfy");
+  } finally {
+    process.chdir(previous);
+    removeOwned(outside, path.dirname(outside));
+  }
+  console.log(
+    "   ok: failure injection ran from outside the repository root and still " +
+      "used the workspace at the requested root",
+  );
+
+  // 3. The state verdicts and the manual plan, against a local index.
+  const index = path.join(work, "inject-state-index");
+  fs.mkdirSync(index);
+  const original: Record<string, string> = {};
+  for (const directory of MEMBERS) {
+    const { name, version } = manifestIdentity(path.join(root, directory, "Cargo.toml"));
+    const stagedLine = indexLine(
+      fs.readFileSync(path.join(work, "registry", "index", indexPath(name)), "utf-8"),
+      name,
+      version,
+    );
+    if (stagedLine === null) {
+      throw new GateError(`self-test: the staged index has no entry for ${name}`);
+    }
+    original[name] = stagedLine;
+    appendIndex(index, name, stagedLine);
+  }
+
+  const base = pathToFileURL(fs.realpathSync(index)).href.replace(/\/+$/, "") + "/";
+  const captures: Record<string, Capture> = {};
+  for (const item of artifacts) {
+    captures[item.name] = {
+      name: item.name,
+      version: item.version,
+      path: item.artifact,
+      digest: item.digest,
+    };
+  }
+
+  const stateOf = (name: string): MemberState => classifyCapture(captures[name]!, base, true);
+  const planNow = (): ReleasePlan => decide([stateOf(coreName), stateOf(lastName)]);
+
+  expectState(IDENTICAL, stateOf(coreName).state, "an artifact that matches the published checksum");
+  expectState(IDENTICAL, stateOf(lastName).state, "the provider matching its published checksum");
+  expectPlan(planNow(), [], "both members already published at the gate checksums");
+
+  rewriteEntry(index, lastName, { cksum: "0".repeat(64) });
+  expectState(
+    DIFFERENT,
+    stateOf(lastName).state,
+    "a provider whose bytes differ from the published checksum",
+  );
+  expectBlocked(planNow(), "a provider published at different bytes");
+
+  rewriteEntry(index, lastName, { cksum: lastDigest, yanked: true });
+  expectState(YANKED, stateOf(lastName).state, "a provider matching but yanked");
+  expectBlocked(planNow(), "a provider matching but yanked");
+
+  mirrorStateIndex(index, original, coreName, lastName);
+  rewriteEntry(index, coreName, { cksum: "0".repeat(64) });
+  expectState(
+    DIFFERENT,
+    stateOf(coreName).state,
+    "a core whose bytes differ from the published checksum",
+  );
+  expectBlocked(planNow(), "a core published at different bytes");
+
+  rewriteEntry(index, coreName, { cksum: coreDigest, yanked: true });
+  expectState(YANKED, stateOf(coreName).state, "a core matching but yanked");
+  expectBlocked(planNow(), "a core matching but yanked");
+
+  mirrorStateIndex(index, original, coreName, lastName);
+  removeIndex(index, lastName);
+  expectState(ABSENT, stateOf(lastName).state, "a provider version the index does not list");
+  expectPlan(
+    planNow(),
+    [lastName],
+    "recovery: the core is published and the provider is absent",
+  );
+
+  // 4. The record contract.
+  verifyRecordBetweenGateAndPreflight(root, work, artifacts, original, coreName, lastName);
+
+  mirrorStateIndex(index, original, coreName, lastName);
+  removeIndex(index, lastName);
+  removeIndex(index, coreName);
+  expectState(ABSENT, stateOf(coreName).state, "a core version the index does not list");
+  expectPlan(planNow(), [coreName, lastName], "a fresh group with neither member published");
+
+  appendIndex(index, lastName, original[lastName]!);
+  expectBlocked(planNow(), "a provider published while the core is absent");
+
+  appendIndex(index, coreName, original[coreName]!);
+  expectPlan(planNow(), [], "both members restored at the gate checksums");
+
+  // 5. Dirty provenance.
+  verifyDirtyProvenance(root, work, artifacts);
+
+  // 6. Byte stability and no publish path.
+  verifyPackageStability(root, work, artifacts);
+  verifyNoPublishPath(root);
+
+  // 7. Unsafe cleanup guards.
+  testCleanupGuards();
+
+  // 8. Full gate from outside the repository root.
+  verifyGateFromOutside(root, artifacts, indexBase, recordPath);
+
+  console.log(
+    "self-test passed: the gate rejects a missing or drifted core; both " +
+      "members are byte-stable; a package stamped dirty is refused even after " +
+      "the tree is clean; the gate record is rejected when its commit, manifest " +
+      "or artifact changes between gate and preflight, and a record and " +
+      "artifact mutated together are rejected against the digest captured when " +
+      "the gate wrote the record; a different record swapped in between the " +
+      "digest read and the parse is never the record that gets parsed, by " +
+      "consumeRecord or recheckRecord; mismatched and matching-but-yanked " +
+      "states block with zero pending publishes, and this program has no " +
+      "publishing path.",
+  );
+}
+
+function mirrorStateIndex(
+  index: string,
+  original: Record<string, string>,
+  coreName: string,
+  lastName: string,
+): void {
+  for (const name of [coreName, lastName]) {
+    const filePath = path.join(index, indexPath(name));
+    fs.writeFileSync(filePath, original[name]! + "\n", "utf-8");
+  }
+}
+
+function verifyDirtyProvenance(
+  root: string,
+  work: string,
+  artifacts: ArtifactInput[],
+): void {
+  const sandbox = path.join(work, "dirty-provenance");
+  if (fs.existsSync(sandbox) || isSymlink(sandbox)) {
+    throw new GateError(
+      `self-test: refusing to reuse ${sandbox}; the dirty-package check needs a directory this run created`,
+    );
+  }
+  fs.mkdirSync(sandbox);
+  try {
+    for (const directory of MEMBERS) {
+      const target = path.join(sandbox, directory);
+      fs.mkdirSync(target);
+      fs.copyFileSync(path.join(root, directory, "Cargo.toml"), path.join(target, "Cargo.toml"));
+    }
+    initGitRepository(sandbox);
+    const commit = gitHead(sandbox);
+    if (gitStatus(sandbox)) {
+      throw new GateError("self-test: the dirty-package sandbox is not clean");
+    }
+
+    const core = artifacts[0]!;
+    const last = artifacts[artifacts.length - 1]!;
+    const artifactDir = path.join(sandbox, "target", "package");
+    fs.mkdirSync(artifactDir, { recursive: true });
+    const dirtyCore = path.join(artifactDir, `${core.name}-${core.version}.crate`);
+    restampCrate(core.artifact, dirtyCore, core.name, core.version, commit, true);
+    const cleanLast = path.join(artifactDir, `${last.name}-${last.version}.crate`);
+    restampCrate(last.artifact, cleanLast, last.name, last.version, commit, false);
+
+    if (gitStatus(sandbox)) {
+      throw new GateError("self-test: the dirty-package tree is not clean after restamping");
+    }
+
+    let refused = false;
+    try {
+      buildRecord(
+        sandbox,
+        [
+          { name: core.name, version: core.version, artifact: dirtyCore, digest: sha256File(dirtyCore) },
+          { name: last.name, version: last.version, artifact: cleanLast, digest: sha256File(cleanLast) },
+        ],
+        commit,
+      );
+    } catch (err) {
+      if (!(err instanceof GateError)) {
+        throw err;
+      }
+      assertMessage(err.message, "dirty=true", "a package stamped dirty is named as the reason");
+      refused = true;
+    }
+    if (!refused) {
+      throw new GateError(
+        "self-test: buildRecord accepted a package stamped dirty after the tree became clean",
+      );
+    }
+    console.log("   ok: a package stamped dirty is refused after the tree is clean");
+
+    const cleanDir = path.join(artifactDir, "clean-stamps");
+    fs.mkdirSync(cleanDir);
+    const cleanCore = path.join(cleanDir, `${core.name}-${core.version}.crate`);
+    restampCrate(core.artifact, cleanCore, core.name, core.version, commit, false);
+    const record = buildRecord(
+      sandbox,
+      [
+        { name: core.name, version: core.version, artifact: cleanCore, digest: sha256File(cleanCore) },
+        { name: last.name, version: last.version, artifact: cleanLast, digest: sha256File(cleanLast) },
+      ],
+      commit,
+    );
+    if (!record.clean) {
+      throw new GateError("self-test: the clean-stamp sandbox record is dirty");
+    }
+    console.log("   ok: the same artifacts with a clean stamp build a record");
+  } finally {
+    removeOwned(sandbox, work);
+  }
+}
+
+function verifyRecordBetweenGateAndPreflight(
+  root: string,
+  work: string,
+  artifacts: ArtifactInput[],
+  original: Record<string, string>,
+  coreName: string,
+  lastName: string,
+): void {
+  const sandbox = path.join(work, "record-contract");
+  if (fs.existsSync(sandbox) || isSymlink(sandbox)) {
+    throw new GateError(
+      `self-test: refusing to reuse ${sandbox}; the record contract needs a directory this run created`,
+    );
+  }
+  fs.mkdirSync(sandbox);
+  try {
+    fs.copyFileSync(path.join(root, "Cargo.toml"), path.join(sandbox, "Cargo.toml"));
+    fs.copyFileSync(path.join(root, "Cargo.lock"), path.join(sandbox, "Cargo.lock"));
+    for (const directory of MEMBERS) {
+      const target = path.join(sandbox, directory);
+      fs.mkdirSync(target);
+      fs.copyFileSync(path.join(root, directory, "Cargo.toml"), path.join(target, "Cargo.toml"));
+    }
+
+    initGitRepository(sandbox);
+    const sandboxCommit = gitHead(sandbox);
+
+    const artifactDir = path.join(sandbox, "target", "package");
+    fs.mkdirSync(artifactDir, { recursive: true });
+    const copied: ArtifactInput[] = [];
+    for (const item of artifacts) {
+      const copy = path.join(artifactDir, `${item.name}-${item.version}.crate`);
+      restampCrate(item.artifact, copy, item.name, item.version, sandboxCommit, false);
+      copied.push({
+        name: item.name,
+        version: item.version,
+        artifact: copy,
+        digest: sha256File(copy),
+      });
+    }
+
+    const cksums: Record<string, string> = {};
+    for (const item of copied) {
+      cksums[item.name] = item.digest;
+    }
+    const sandboxOriginal: Record<string, string> = {};
+    for (const memberName of [coreName, lastName]) {
+      const entry = JSON.parse(original[memberName]!) as Record<string, unknown>;
+      entry["cksum"] = cksums[memberName]!;
+      sandboxOriginal[memberName] = JSON.stringify(entry);
+    }
+
+    const record = buildRecord(sandbox, copied, sandboxCommit);
+    if (!record.clean) {
+      throw new GateError(
+        "self-test: the record contract sandbox is dirty before the record was written",
+      );
+    }
+    const recordPath = path.join(work, "record-contract.json");
+    const recordDigest = writeRecord(recordPath, record);
+    if (!recordsEqual(readRecord(recordPath), record)) {
+      throw new GateError("self-test: the gate record did not round-trip");
+    }
+
+    const outside = path.join(work, "record-contract-outside");
+    fs.mkdirSync(outside);
+    const index = path.join(work, "record-contract-index");
+    fs.mkdirSync(index);
+    for (const memberName of [coreName, lastName]) {
+      appendIndex(index, memberName, sandboxOriginal[memberName]!);
+    }
+    const base = pathToFileURL(fs.realpathSync(index)).href.replace(/\/+$/, "") + "/";
+
+    let [status, output] = runPreflightRecord(
+      sandbox,
+      recordPath,
+      recordDigest,
+      artifactDir,
+      base,
+      outside,
+    );
+    if (status !== 0) {
+      throw new GateError(
+        `self-test: preflight rejected a gate record that describes the checkout:\n${output}`,
+      );
+    }
+    assertMessage(output, "gate record", "preflight says which record it consumed");
+    assertMessage(output, "nothing to publish", "preflight reports both members at the recorded digest");
+    console.log("   ok: preflight consumes the gate record and prints its digests");
+
+    verifyRecordBytesAreTheParsedBytes(sandbox, recordPath, record, recordDigest, artifactDir);
+
+    const coreRecord = record.members[0]!;
+    const lastRecord = record.members[record.members.length - 1]!;
+    if (coreRecord.name !== coreName || lastRecord.name !== lastName) {
+      throw new GateError("self-test: the record members are not in release order");
+    }
+
+    const originalRecordBytes = fs.readFileSync(recordPath);
+    if (sha256File(recordPath) !== recordDigest) {
+      throw new GateError("self-test: the record digest does not describe the record the gate just wrote");
+    }
+
+    // Corrupt JSON
+    fs.writeFileSync(recordPath, "{ not a gate record");
+    [status, output] = runPreflightRecord(
+      sandbox,
+      recordPath,
+      recordDigest,
+      artifactDir,
+      base,
+      outside,
+    );
+    expectPreflightRefusal(
+      status,
+      output,
+      "captured when the gate wrote it",
+      "a record changed into invalid JSON after the gate",
+    );
+    assertNotMessage(
+      output,
+      "not a readable gate record",
+      "the record digest is checked before parsing",
+    );
+    fs.writeFileSync(recordPath, originalRecordBytes);
+    console.log("   ok: a changed record is refused against the captured digest before it is parsed");
+
+    // Forged artifact + record together
+    const forgedArtifact = path.join(artifactDir, coreRecord.artifact);
+    const originalArtifactBytes = fs.readFileSync(forgedArtifact);
+    fs.writeFileSync(
+      forgedArtifact,
+      Buffer.concat([originalArtifactBytes, Buffer.from("\nforged between gate and preflight\n")]),
+    );
+    const forgedDigest = sha256File(forgedArtifact);
+    const forged = JSON.parse(originalRecordBytes.toString("utf-8")) as {
+      members: Array<Record<string, unknown>>;
+    };
+    for (const entry of forged.members) {
+      if (entry["name"] === coreRecord.name) {
+        entry["sha256"] = forgedDigest;
+      }
+    }
+    fs.writeFileSync(recordPath, JSON.stringify(sortKeysDeep(forged), null, 2) + "\n", "utf-8");
+    if (recordDigest === sha256File(recordPath)) {
+      throw new GateError("self-test: the forged record hash is unchanged");
+    }
+    [status, output] = runPreflightRecord(
+      sandbox,
+      recordPath,
+      recordDigest,
+      artifactDir,
+      base,
+      outside,
+    );
+    expectPreflightRefusal(
+      status,
+      output,
+      "captured when the gate wrote it",
+      "a record and artifact mutated together",
+    );
+    assertNotMessage(output, "publishing is manual", "a forged record never reaches a plan");
+    fs.writeFileSync(recordPath, originalRecordBytes);
+    fs.writeFileSync(forgedArtifact, originalArtifactBytes);
+    console.log(
+      "   ok: a record and artifact mutated together are refused against the digest captured from the gate",
+    );
+
+    // Mutated artifact
+    const mutated = path.join(artifactDir, coreRecord.artifact);
+    const preserved = fs.readFileSync(mutated);
+    fs.writeFileSync(
+      mutated,
+      Buffer.concat([preserved, Buffer.from("mutated between gate and preflight")]),
+    );
+    [status, output] = runPreflightRecord(
+      sandbox,
+      recordPath,
+      recordDigest,
+      artifactDir,
+      base,
+      outside,
+    );
+    expectPreflightRefusal(
+      status,
+      output,
+      "changed after the gate verified it",
+      "an artifact mutated between gate and preflight",
+    );
+    assertMessage(output, coreRecord.sha256, "the refusal names the digest the gate recorded");
+    fs.writeFileSync(mutated, preserved);
+    console.log("   ok: an artifact mutated between gate and preflight is refused before any plan");
+
+    // Missing artifact
+    fs.unlinkSync(mutated);
+    [status, output] = runPreflightRecord(
+      sandbox,
+      recordPath,
+      recordDigest,
+      artifactDir,
+      base,
+      outside,
+    );
+    expectPreflightRefusal(status, output, "is missing", "an artifact removed between gate and preflight");
+    fs.writeFileSync(mutated, preserved);
+    console.log("   ok: a missing artifact is refused before any plan");
+
+    // Changed manifest
+    const manifest = path.join(sandbox, "config", "Cargo.toml");
+    const manifestText = fs.readFileSync(manifest, "utf-8");
+    fs.writeFileSync(manifest, manifestText + "\n# changed after the gate\n", "utf-8");
+    [status, output] = runPreflightRecord(
+      sandbox,
+      recordPath,
+      recordDigest,
+      artifactDir,
+      base,
+      outside,
+    );
+    expectPreflightRefusal(
+      status,
+      output,
+      "manifest changed after the gate",
+      "a manifest changed between gate and preflight",
+    );
+    fs.writeFileSync(manifest, manifestText, "utf-8");
+    console.log("   ok: a manifest changed after the gate is refused before any plan");
+
+    // Dirty checkout
+    const source = path.join(sandbox, "config", "src", "lib.rs");
+    fs.mkdirSync(path.dirname(source));
+    fs.writeFileSync(source, "pub fn changed() {}\n", "utf-8");
+    [status, output] = runPreflightRecord(
+      sandbox,
+      recordPath,
+      recordDigest,
+      artifactDir,
+      base,
+      outside,
+    );
+    expectPreflightRefusal(
+      status,
+      output,
+      "checkout has changed since the gate ran",
+      "a source file changed between gate and preflight",
+    );
+    fs.unlinkSync(source);
+    fs.rmSync(path.dirname(source), { recursive: true });
+    console.log("   ok: a changed checkout is refused before any plan");
+
+    // Moved HEAD
+    fs.writeFileSync(path.join(sandbox, "stale.txt"), "a newer commit\n", "utf-8");
+    commitAll(sandbox, "move HEAD after the gate record");
+    [status, output] = runPreflightRecord(
+      sandbox,
+      recordPath,
+      recordDigest,
+      artifactDir,
+      base,
+      outside,
+    );
+    expectPreflightRefusal(
+      status,
+      output,
+      "gate record is stale",
+      "a record from a different commit",
+    );
+    assertMessage(output, "commit", "the refusal says the commit does not match");
+    console.log("   ok: a record from another commit is refused before any plan");
+    runGit(sandbox, "reset", "--hard", record.commit);
+
+    // Registry states via CLI
+    mirrorStateIndex(index, sandboxOriginal, coreName, lastName);
+    removeIndex(index, lastName);
+    [status, output] = runPreflightRecord(
+      sandbox,
+      recordPath,
+      recordDigest,
+      artifactDir,
+      base,
+      outside,
+    );
+    if (status !== 0) {
+      throw new GateError(`self-test: preflight treated one absent member as a failure:\n${output}`);
+    }
+    assertMessage(output, "publishing is manual", "the plan says publishing is manual");
+    assertMessage(
+      output,
+      `cargo publish --package ${lastName}`,
+      "the plan names the member a human must publish",
+    );
+    assertMessage(
+      output,
+      lastRecord.sha256,
+      "the plan prints the recorded digest to compare afterwards",
+    );
+    assertMessage(output, "system-admin", "the plan says who supplies the token");
+    assertMessage(output, "RELEASE.md", "the plan points at the documented procedure");
+    assertNotMessage(output, "Uploading", "the plan publishes nothing");
+    console.log(`   ok: preflight reports ${lastName} as manual work and publishes nothing`);
+
+    for (const [injected, needle, desc] of [
+      [{ cksum: "0".repeat(64), yanked: false }, "different", "different bytes"],
+      [{ cksum: lastRecord.sha256, yanked: true }, "yanked", "matching but yanked"],
+    ] as const) {
+      mirrorStateIndex(index, sandboxOriginal, coreName, lastName);
+      rewriteEntry(index, lastName, { ...injected });
+      [status, output] = runPreflightRecord(
+        sandbox,
+        recordPath,
+        recordDigest,
+        artifactDir,
+        base,
+        outside,
+      );
+      expectPreflightRefusal(status, output, needle, `a provider published at ${desc}`);
+    }
+
+    mirrorStateIndex(index, sandboxOriginal, coreName, lastName);
+    removeIndex(index, coreName);
+    [status, output] = runPreflightRecord(
+      sandbox,
+      recordPath,
+      recordDigest,
+      artifactDir,
+      base,
+      outside,
+    );
+    expectPreflightRefusal(
+      status,
+      output,
+      "inconsistent",
+      "a provider published while the core is absent",
+    );
+
+    mirrorStateIndex(index, sandboxOriginal, coreName, lastName);
+    removeIndex(index, coreName);
+    removeIndex(index, lastName);
+    [status, output] = runPreflightRecord(
+      sandbox,
+      recordPath,
+      recordDigest,
+      artifactDir,
+      base,
+      outside,
+    );
+    if (status !== 0) {
+      throw new GateError(`self-test: preflight treated a fresh group as a failure:\n${output}`);
+    }
+    assertMessage(output, `cargo publish --package ${coreName}`, "a fresh group plans the core first");
+    assertMessage(output, `cargo publish --package ${lastName}`, "a fresh group plans the provider second");
+    assertNotMessage(output, "Uploading", "a fresh group still publishes nothing");
+    console.log("   ok: a fresh group prints the ordered manual plan and no upload");
+  } finally {
+    removeOwned(sandbox, work);
+  }
+}
+
+function verifyRecordBytesAreTheParsedBytes(
+  root: string,
+  recordPath: string,
+  record: ReleaseRecord,
+  recordDigest: string,
+  artifactDir: string,
+): void {
+  const original = fs.readFileSync(recordPath);
+  if (sha256Buffer(original) !== recordDigest) {
+    throw new GateError("self-test: the record does not hash to the digest captured for it");
+  }
+  const replacement = serializeRecord({
+    commit: "0".repeat(record.commit.length),
+    clean: record.clean,
+    members: record.members,
+  });
+  if (replacement.equals(original)) {
+    throw new GateError("self-test: the substituted record is not different");
+  }
+  if (sha256Buffer(replacement) === recordDigest) {
+    throw new GateError(
+      "self-test: the substituted record hashes to the captured digest, so the swap would be invisible",
+    );
+  }
+
+  const swapped: string[] = [];
+  const swap = (targetPath: string): void => {
+    fs.writeFileSync(targetPath, replacement);
+    if (!fs.readFileSync(targetPath).equals(replacement)) {
+      throw new GateError("self-test: the record swap did not reach the file");
+    }
+    swapped.push(targetPath);
+  };
+
+  let consumed: ReleaseRecord;
+  let captures: Capture[];
+  try {
+    setRecordSwapHook(swap);
+    [consumed, captures] = consumeRecord(root, recordPath, artifactDir, recordDigest);
+  } catch (err) {
+    throw new GateError(
+      `self-test: consumeRecord parsed a record that was swapped in after its digest was checked: ${err}`,
+    );
+  } finally {
+    setRecordSwapHook(null);
+  }
+
+  if (swapped.length !== 1) {
+    throw new GateError(
+      "self-test: consumeRecord no longer reads and verifies the record in one step, so the swap window is not observable",
+    );
+  }
+  if (!fs.readFileSync(recordPath).equals(replacement)) {
+    throw new GateError("self-test: the record was not swapped while consumeRecord ran");
+  }
+  if (!recordsEqual(consumed, record)) {
+    throw new GateError("self-test: consumeRecord parsed bytes its digest check did not cover");
+  }
+  const gotDigests = JSON.stringify(captures.map((c) => c.digest));
+  const wantDigests = JSON.stringify(record.members.map((m) => m.sha256));
+  if (gotDigests !== wantDigests) {
+    throw new GateError("self-test: consumeRecord did not report the recorded artifact digests");
+  }
+  fs.writeFileSync(recordPath, original);
+
+  swapped.length = 0;
+  try {
+    setRecordSwapHook(swap);
+    recheckRecord(root, recordPath, record, artifactDir, recordDigest);
+  } catch (err) {
+    throw new GateError(
+      `self-test: recheckRecord parsed a record that was swapped in after its digest was checked: ${err}`,
+    );
+  } finally {
+    setRecordSwapHook(null);
+  }
+
+  if (swapped.length !== 1) {
+    throw new GateError(
+      "self-test: recheckRecord no longer reads and verifies the record in one step, so the swap window is not observable",
+    );
+  }
+  if (!fs.readFileSync(recordPath).equals(replacement)) {
+    throw new GateError("self-test: the record was not swapped while recheckRecord ran");
+  }
+  fs.writeFileSync(recordPath, original);
+  console.log(
+    "   ok: the digest check and the parser consume one read, so a record " +
+      "swapped in between is neither parsed by consumeRecord nor recheckRecord",
+  );
+}
+
+function buildSubprocessEnv(
+  args: string[],
+  baseEnv: Record<string, string | undefined> = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(baseEnv)) {
+    if (v !== undefined && k !== "STAGE_GATE_ARGC" && !k.startsWith("STAGE_GATE_ARG_")) {
+      env[k] = v;
+    }
+  }
+  env["STAGE_GATE_ARGC"] = String(args.length);
+  for (let i = 0; i < args.length; i++) {
+    env[`STAGE_GATE_ARG_${i}`] = args[i]!;
+  }
+  return env;
+}
+
+function runPreflightRecord(
+  root: string,
+  recordPath: string,
+  expectedRecordSha256: string,
+  artifactDir: string,
+  base: string,
+  cwd: string,
+): [number, string] {
+  const env = buildSubprocessEnv([
+    "preflight",
+    "--root",
+    root,
+    "--record",
+    recordPath,
+    "--expected-record-sha256",
+    expectedRecordSha256,
+    "--artifact-dir",
+    artifactDir,
+    "--index-base",
+    base,
+  ]);
+  const result = spawnSync("vjs", [SELF_PATH], {
+    cwd,
+    env,
+    encoding: "utf-8",
+  });
+  return [result.status ?? 1, (result.stdout ?? "") + (result.stderr ?? "")];
+}
+
+function expectPreflightRefusal(
+  status: number,
+  output: string,
+  needle: string,
+  description: string,
+): void {
+  if (status === 0) {
+    throw new GateError(`self-test: preflight accepted ${description}, but it must refuse`);
+  }
+  assertMessage(output, needle, `preflight names ${description}`);
+  assertMessage(output, "Nothing was published", "preflight says nothing was published");
+  assertNotMessage(output, "publishing is manual", "preflight printed no manual plan");
+  assertNotMessage(output, "nothing to publish", "preflight printed no successful plan");
+  assertNotMessage(output, "Uploading", "preflight did not reach a publishing path");
+  console.log(`   ok: preflight refuses ${description} from outside the repository`);
+}
+
+function initGitRepository(root: string): void {
+  runGit(root, "init", "-q");
+  fs.writeFileSync(path.join(root, ".gitignore"), "/target\n", "utf-8");
+  commitAll(root, "self-test: record contract");
+}
+
+function commitAll(root: string, message: string): void {
+  runGit(root, "add", "-A");
+  const env: Record<string, string> = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (v !== undefined) {
+      env[k] = v;
+    }
+  }
+  env["GIT_AUTHOR_NAME"] = "stage-gate self-test";
+  env["GIT_AUTHOR_EMAIL"] = "stage-gate-self-test@example.invalid";
+  env["GIT_COMMITTER_NAME"] = "stage-gate self-test";
+  env["GIT_COMMITTER_EMAIL"] = "stage-gate-self-test@example.invalid";
+  const result = spawnSync(
+    "git",
+    ["-C", root, "-c", "commit.gpgsign=false", "commit", "-q", "-m", message],
+    { encoding: "utf-8", env },
+  );
+  if (result.status !== 0) {
+    throw new GateError(
+      `self-test: cannot commit the record contract sandbox: ${(result.stderr || result.stdout).trim()}`,
+    );
+  }
+}
+
+function runGit(root: string, ...args: string[]): void {
+  const result = spawnSync("git", ["-C", root, ...args], { encoding: "utf-8" });
+  if (result.status !== 0) {
+    throw new GateError(
+      `self-test: \`git -C ${root} ${args.join(" ")}\` exited ${result.status}: ${(result.stderr || result.stdout).trim()}`,
+    );
+  }
+}
+
+function verifyPackageStability(
+  root: string,
+  work: string,
+  artifacts: ArtifactInput[],
+): void {
+  const configPath = path.join(work, "cargo-config.toml");
+  for (const { name, version, artifact, digest } of artifacts) {
+    const target = ownedTempDir(work, `stability-${name}-`, work, "package stability directory");
+    try {
+      run(
+        [
+          "cargo",
+          "package",
+          "--package",
+          name,
+          "--locked",
+          "--offline",
+          "--config",
+          configPath,
+          "--target-dir",
+          target,
+        ],
+        root,
+      );
+      const produced = path.join(target, "package", `${name}-${version}.crate`);
+      if (!isRegularFile(produced)) {
+        throw new GateError(
+          `self-test: cargo package did not reproduce ${path.basename(artifact)}`,
+        );
+      }
+      const reproduced = sha256File(produced);
+      if (reproduced !== digest) {
+        throw new GateError(
+          `self-test: ${name} packaged as sha256 ${reproduced} on the ` +
+            `second run, not ${digest}; the gate artifact is not stable`,
+        );
+      }
+      console.log(`   ok: cargo package reproduced ${name} at sha256 ${digest}`);
+    } finally {
+      removeOwnedQuietly(target, work);
+    }
+  }
+}
+
+function verifyNoPublishPath(root: string): void {
+  const source = fs.readFileSync(SELF_PATH, "utf-8");
+  // Built by concatenation so this check does not match its own list.
+  const forbidden: Array<[string, string]> = [
+    ["function publish" + "_release(", "a publishing function"],
+    ['"' + "publish" + '",', "a cargo publish invocation"],
+    ["execute" + "_plan(", "an upload scheduler"],
+    ['"' + "Author" + "ization" + '"', "registry authentication"],
+    ['["CARGO_REGISTRY' + '_TOKEN"]', "a registry token environment read"],
+    [".CARGO_REGISTRY" + "_TOKEN", "a registry token environment read"],
+    ["https://crates.io/api/v1/" + "crates/new", "a write request to the registry API"],
+  ];
+  for (const [marker, why] of forbidden) {
+    if (source.includes(marker)) {
+      throw new GateError(
+        `self-test: ${path.basename(SELF_PATH)} still contains ${JSON.stringify(marker)}, which is ${why}`,
+      );
+    }
+  }
+  console.log("   ok: the gate has no publishing function, request or token read");
+
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "stage-gate-publish-outside-"));
+  try {
+    const baseEnv: Record<string, string | undefined> = { ...process.env };
+    delete baseEnv["CARGO_REGISTRY" + "_TOKEN"];
+    const verb = "pub" + "lish";
+    const env = buildSubprocessEnv(
+      [
+        verb,
+        "--root",
+        root,
+        "--manifest",
+        path.join(root, "config", "Cargo.toml"),
+        "--artifact-dir",
+        path.join(targetDir(root), "package"),
+      ],
+      baseEnv,
+    );
+    const result = spawnSync("vjs", [SELF_PATH], {
+      cwd: outside,
+      env,
+      encoding: "utf-8",
+    });
+    const output = (result.stdout ?? "") + (result.stderr ?? "");
+    if (result.status === 0) {
+      throw new GateError("self-test: the publish subcommand was accepted");
+    }
+    assertMessage(output, "invalid choice", "publish is not a command");
+    assertNotMessage(output, "Uploading", "no publishing code ran");
+    console.log("   ok: the publish subcommand is rejected before any action");
+  } finally {
+    removeOwned(outside, path.dirname(outside));
+  }
+}
+
+export function testCleanupGuards(): void {
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "stage-gate-symlink-"));
+  try {
+    const real = path.join(sandbox, "real-target");
+    fs.mkdirSync(real);
+    fs.writeFileSync(path.join(real, "sentinel"), "keep", "utf-8");
+    const repository = path.join(sandbox, "repo");
+    fs.mkdirSync(repository);
+    fs.symlinkSync(real, path.join(repository, "target"));
+
+    let refused = false;
+    try {
+      ownedTempDir(
+        path.join(repository, "target"),
+        WORK_PREFIX,
+        repository,
+        "release gate work directory",
+      );
+    } catch (err) {
+      if (!(err instanceof GateError) || !err.message.includes("symbolic link")) {
+        throw err;
+      }
+      console.log("   ok: a symlinked Cargo target directory is refused");
+      refused = true;
+    }
+    if (!refused) {
+      throw new GateError(
+        "self-test: a symlinked target directory was accepted; the gate could delete a directory outside the repository",
+      );
+    }
+
+    if (!isRegularFile(path.join(real, "sentinel"))) {
+      throw new GateError("self-test: the symlink guard deleted the target's contents");
+    }
+    const leaked = fs.readdirSync(real).filter((f) => f.startsWith(WORK_PREFIX));
+    if (leaked.length > 0) {
+      throw new GateError(
+        "self-test: the symlink guard created a work directory in the target of the symlink",
+      );
+    }
+
+    const outsideFile = path.join(sandbox, "outside.txt");
+    fs.writeFileSync(outsideFile, "keep", "utf-8");
+    const owned = path.join(sandbox, "owned");
+    fs.mkdirSync(owned);
+    let cleanupRefused = false;
+    try {
+      removeOwned(outsideFile, owned);
+    } catch (err) {
+      if (!(err instanceof GateError)) {
+        throw err;
+      }
+      console.log("   ok: cleanup refuses a path outside its owned root");
+      cleanupRefused = true;
+    }
+    if (!cleanupRefused) {
+      throw new GateError("self-test: cleanup removed a path outside its owned root");
+    }
+    if (!isRegularFile(outsideFile)) {
+      throw new GateError("self-test: cleanup deleted an unowned file");
+    }
+  } finally {
+    removeOwned(sandbox, path.dirname(sandbox));
+  }
+}
+
+function verifyGateFromOutside(
+  root: string,
+  artifacts: ArtifactInput[],
+  indexBase: string,
+  recordPath: string,
+): void {
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "stage-gate-outside-gate-"));
+  const digestPath = path.join(path.dirname(recordPath), path.basename(recordPath) + ".sha256");
+  try {
+    const env = buildSubprocessEnv([
+      "gate",
+      "--root",
+      root,
+      "--index-base",
+      indexBase,
+      "--record",
+      recordPath,
+      "--record-sha256-out",
+      digestPath,
+    ]);
+    const result = spawnSync("vjs", [SELF_PATH], {
+      cwd: outside,
+      env,
+      encoding: "utf-8",
+    });
+    const output = (result.stdout ?? "") + (result.stderr ?? "");
+    if (result.status !== 0) {
+      throw new GateError(
+        `self-test: the gate failed when run from outside the repository root:\n${output}`,
+      );
+    }
+    assertMessage(output, "gate passed", "the gate run from outside the repository root");
+    for (const { name, artifact, digest } of artifacts) {
+      if (!isRegularFile(artifact)) {
+        throw new GateError(
+          `self-test: the outside-root gate lost ${path.basename(artifact)}`,
+        );
+      }
+      const reproduced = sha256File(artifact);
+      if (reproduced !== digest) {
+        throw new GateError(
+          `self-test: the outside-root gate repackaged ${name} as sha256 ${reproduced}, not ${digest}`,
+        );
+      }
+    }
+    const written = readRecord(recordPath);
+    const expected: Record<string, string> = {};
+    for (const item of artifacts) {
+      expected[item.name] = item.digest;
+    }
+    for (const member of written.members) {
+      if (member.sha256 !== expected[member.name]) {
+        throw new GateError(
+          `self-test: the outside-root gate recorded ${member.name} at ${member.sha256}, not ${expected[member.name]}`,
+        );
+      }
+    }
+    if (!isRegularFile(digestPath)) {
+      throw new GateError("self-test: the gate did not write the record digest it was asked for");
+    }
+    const handoff = fs.readFileSync(digestPath, "utf-8").trim();
+    const actual = sha256File(recordPath);
+    if (handoff !== actual) {
+      throw new GateError(
+        `self-test: the gate wrote record digest ${handoff}, but the record hashes to ${actual}; preflight would reject its own run`,
+      );
+    }
+    assertMessage(
+      output,
+      `record sha256: ${actual}`,
+      "the gate printed the digest of the record it wrote",
+    );
+    console.log(
+      "   ok: the gate ran from outside the repository root, reproduced " +
+        "both artifacts, rewrote the record and handed off its digest",
+    );
+  } finally {
+    if (fs.existsSync(digestPath)) {
+      fs.unlinkSync(digestPath);
+    }
+    removeOwned(outside, path.dirname(outside));
+  }
+}
+
+function packageCommand(work: string, name: string, registry: string): string[] {
+  const configPath = path.join(work, `cargo-config-${path.basename(registry)}.toml`);
+  fs.writeFileSync(configPath, sourceConfig(registry), "utf-8");
+  return [
+    "cargo",
+    "package",
+    "--package",
+    name,
+    "--locked",
+    "--offline",
+    "--config",
+    configPath,
+  ];
+}
+
+function expectFailure(command: string[], cwd: string, description: string): string {
+  const result = spawnSync(command[0]!, command.slice(1), {
+    cwd,
+    encoding: "utf-8",
+  });
+  const output = (result.stdout ?? "") + (result.stderr ?? "");
+  if (result.status === 0) {
+    throw new GateError(`self-test: ${description} succeeded, but the gate must reject it`);
+  }
+  console.log(`   ok: ${description} fails as it must`);
+  return output;
+}
+
+function assertMessage(output: string, needle: string, description: string): void {
+  if (!output.includes(needle)) {
+    throw new GateError(
+      `self-test: ${description} did not hold; expected ${JSON.stringify(needle)} in:\n${output}`,
+    );
+  }
+  console.log(`   ok: ${description}`);
+}
+
+function assertNotMessage(output: string, needle: string, description: string): void {
+  if (output.includes(needle)) {
+    throw new GateError(
+      `self-test: ${description} did not hold; did not expect ${JSON.stringify(needle)} in:\n${output}`,
+    );
+  }
+  console.log(`   ok: ${description}`);
+}
+
+function expectState(expected: string, actual: string, description: string): void {
+  if (expected !== actual) {
+    throw new GateError(
+      `self-test: ${description} reported ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`,
+    );
+  }
+  console.log(`   ok: ${description} reports ${expected}`);
+}
+
+function expectPlan(plan: ReleasePlan, pending: string[], description: string): void {
+  if (plan.blocking.length > 0) {
+    throw new GateError(`self-test: ${description} was blocked: ${plan.blocking.join("; ")}`);
+  }
+  if (JSON.stringify(plan.pending) !== JSON.stringify(pending)) {
+    throw new GateError(
+      `self-test: ${description} planned ${JSON.stringify(plan.pending)}, expected ${JSON.stringify(pending)}`,
+    );
+  }
+  console.log(
+    `   ok: ${description} plans ${pending.length > 0 ? JSON.stringify(pending) : "no manual publishes"}`,
+  );
+}
+
+function expectBlocked(plan: ReleasePlan, description: string): void {
+  if (plan.blocking.length === 0) {
+    throw new GateError(`self-test: ${description} was not blocked`);
+  }
+  if (plan.pending.length > 0) {
+    throw new GateError(
+      `self-test: ${description} was blocked but still planned publishes ${JSON.stringify(plan.pending)}`,
+    );
+  }
+  console.log(`   ok: ${description} is blocked with zero pending publishes`);
+}
+
+function copyRegistry(source: string, destination: string): string {
+  if (fs.existsSync(destination) || isSymlink(destination)) {
+    throw new GateError(
+      `self-test: refusing to reuse ${destination}; each injected registry must be a directory this run created`,
+    );
+  }
+  fs.cpSync(source, destination, { recursive: true });
+  return destination;
+}
+
+export function bumpMajor(version: string): string {
+  const release = version.split("-", 1)[0]!.split("+", 1)[0]!;
+  const major = Number.parseInt(release.split(".")[0]!, 10);
+  return `${major + 1}.0.0`;
+}
+
+// --------------------------------------------------------------------------
+// registry plumbing
+// --------------------------------------------------------------------------
+
+export function sourceConfig(registry: string): string {
+  return (
+    "[source.crates-io]\n" +
+    'replace-with = "staged"\n\n' +
+    "[source.staged]\n" +
+    `local-registry = "${registry}"\n`
+  );
+}
+
+export function indexPath(name: string): string {
+  if (name.length === 1) {
+    return `1/${name}`;
+  }
+  if (name.length === 2) {
+    return `2/${name}`;
+  }
+  if (name.length === 3) {
+    return `3/${name[0]}/${name}`;
+  }
+  return `${name.slice(0, 2)}/${name.slice(2, 4)}/${name}`;
+}
+
+function sleepMs(ms: number): void {
+  const sab = new SharedArrayBuffer(4);
+  const view = new Int32Array(sab);
+  Atomics.wait(view, 0, 0, ms);
+}
+
+export function fetchIndex(name: string, indexBase: string): string {
+  const url = indexBase + indexPath(name);
+  if (url.startsWith("file://")) {
+    const filePath = fileURLToPath(url);
+    try {
+      return fs.readFileSync(filePath, "utf-8");
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code === "ENOENT" || code === "ENOTDIR") {
+        return "";
+      }
+      throw new GateError(`cannot read ${url}: ${err}`);
+    }
+  }
+
+  let lastError = "";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const result = spawnSync(
+      "curl",
+      ["-sS", "--max-time", "30", "-w", "\n%{http_code}", url],
+      { encoding: "utf-8" },
+    );
+    if (result.status === 0) {
+      const stdout = result.stdout ?? "";
+      const lastNewline = stdout.lastIndexOf("\n");
+      const body = lastNewline === -1 ? "" : stdout.slice(0, lastNewline);
+      const codeStr = (lastNewline === -1 ? stdout : stdout.slice(lastNewline + 1)).trim();
+      const httpCode = Number.parseInt(codeStr, 10);
+      if (httpCode === 200) {
+        return body;
+      }
+      if (httpCode === 404) {
+        return "";
+      }
+      lastError = `HTTP ${codeStr}`;
+    } else {
+      lastError = (result.stderr || `curl exited ${result.status}`).trim();
+    }
+    if (attempt < 2) {
+      sleepMs(2000 * (attempt + 1));
+    }
+  }
+  throw new GateError(`cannot read ${url}: ${lastError}`);
+}
+
+export function indexLine(document: string, name: string, version: string): string | null {
+  for (const rawLine of document.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) {
+      continue;
+    }
+    const entry = JSON.parse(line) as Record<string, unknown>;
+    if (entry["name"] === name && entry["vers"] === version) {
+      return line;
+    }
+  }
+  return null;
+}
+
+export function appendIndex(indexRoot: string, name: string, line: string): void {
+  const filePath = path.join(indexRoot, indexPath(name));
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.appendFileSync(filePath, line + "\n", "utf-8");
+}
+
+function removeIndex(indexRoot: string, name: string): void {
+  const filePath = path.join(indexRoot, indexPath(name));
+  if (fs.existsSync(filePath)) {
+    fs.unlinkSync(filePath);
+  }
+}
+
+function rewriteEntry(
+  indexRoot: string,
+  name: string,
+  changes: Record<string, unknown>,
+): void {
+  const filePath = path.join(indexRoot, indexPath(name));
+  const lines: string[] = [];
+  for (const rawLine of fs.readFileSync(filePath, "utf-8").split(/\r?\n/)) {
+    if (!rawLine.trim()) {
+      continue;
+    }
+    const entry = JSON.parse(rawLine) as Record<string, unknown>;
+    if (entry["name"] === name) {
+      for (const [k, v] of Object.entries(changes)) {
+        entry[k] = v;
+      }
+    }
+    lines.push(JSON.stringify(entry));
+  }
+  fs.writeFileSync(filePath, lines.join("\n") + "\n", "utf-8");
+}
+
+function renameIndexVersion(indexRoot: string, name: string, oldVer: string, newVer: string): void {
+  const filePath = path.join(indexRoot, indexPath(name));
+  const lines: string[] = [];
+  for (const rawLine of fs.readFileSync(filePath, "utf-8").split(/\r?\n/)) {
+    if (!rawLine.trim()) {
+      continue;
+    }
+    const entry = JSON.parse(rawLine) as Record<string, unknown>;
+    if (entry["vers"] === oldVer) {
+      entry["vers"] = newVer;
+    }
+    lines.push(JSON.stringify(entry));
+  }
+  fs.writeFileSync(filePath, lines.join("\n") + "\n", "utf-8");
+}
+
+// --------------------------------------------------------------------------
+// safe filesystem ownership
+// --------------------------------------------------------------------------
+
+function lstatIfExists(filePath: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(filePath);
+  } catch (err) {
+    const code = (err as { code?: string }).code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return null;
+    }
+    throw err;
+  }
+}
+
+function isSymlink(filePath: string): boolean {
+  const st = lstatIfExists(filePath);
+  return st !== null && st.isSymbolicLink();
+}
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isRealDir(filePath: string): boolean {
+  const st = lstatIfExists(filePath);
+  return st !== null && !st.isSymbolicLink() && st.isDirectory();
+}
+
+function isRelativeTo(child: string, parent: string): boolean {
+  const rel = path.relative(parent, child);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+export function requireRepository(root: string): void {
+  if (!isRegularFile(path.join(root, "Cargo.toml"))) {
+    throw new GateError(
+      `${root} does not look like the repository root: no Cargo.toml there. ` +
+        "Pass --root with the checkout that carries the workspace manifest.",
+    );
+  }
+  if (!isRegularFile(path.join(root, "Cargo.lock"))) {
+    throw new GateError(
+      `${root} has no Cargo.lock. The gate stages the locked graph, so the ` +
+        "release must be cut from the committed lockfile.",
+    );
+  }
+}
+
+export function ensureDirectory(dirPath: string, start: string, description: string): void {
+  refuseSymlinkAncestors(dirPath, start, description);
+  const existing = lstatIfExists(dirPath);
+  if (existing !== null && !existing.isDirectory()) {
+    throw new GateError(
+      `${description} ${dirPath} exists and is not a directory. The release ` +
+        "gate will not replace it; move it aside or point CARGO_TARGET_DIR elsewhere.",
+    );
+  }
+  fs.mkdirSync(dirPath, { recursive: true });
+  if (!isRealDir(dirPath)) {
+    throw new GateError(
+      `${description} ${dirPath} is not a real directory. The release gate ` +
+        "refuses to create or delete through a symbolic link; point CARGO_TARGET_DIR at a real directory.",
+    );
+  }
+  refuseSymlinkAncestors(dirPath, start, description);
+}
+
+export function ownedTempDir(
+  parent: string,
+  prefix: string,
+  start: string,
+  description: string,
+): string {
+  ensureDirectory(parent, start, description);
+  const created = fs.mkdtempSync(path.join(parent, prefix));
+  if (!isRealDir(created)) {
+    throw new GateError(`${description} ${created} is not a real directory`);
+  }
+  refuseSymlinkAncestors(created, start, description);
+  const resolvedParent = fs.realpathSync(parent);
+  if (!isRelativeTo(fs.realpathSync(created), resolvedParent)) {
+    throw new GateError(
+      `${description} ${created} escaped ${resolvedParent}; refusing to use it`,
+    );
+  }
+  return created;
+}
+
+export function refuseSymlinkAncestors(
+  targetPath: string,
+  start: string | null,
+  description: string,
+): void {
+  if (targetPath.split(/[\\/]/).includes("..")) {
+    throw new GateError(
+      `${description} ${targetPath} contains '..'. The release gate refuses a ` +
+        "path it cannot check component by component.",
+    );
+  }
+  const absolute = path.resolve(targetPath);
+  if (start !== null) {
+    const startAbs = path.resolve(start);
+    if (isRelativeTo(absolute, startAbs)) {
+      const rel = path.relative(startAbs, absolute);
+      if (rel) {
+        let current = startAbs;
+        for (const part of rel.split(path.sep)) {
+          current = path.join(current, part);
+          if (isSymlink(current)) {
+            throw new GateError(
+              `${description} ${current} is a symbolic link. The release ` +
+                "gate refuses to create or delete through a symlinked path; point CARGO_TARGET_DIR at a real directory.",
+            );
+          }
+        }
+      }
+      return;
+    }
+  }
+
+  const parsed = path.parse(absolute);
+  let current = parsed.root;
+  const rest = absolute.slice(parsed.root.length).split(path.sep).filter((p) => p.length > 0);
+  for (const part of rest) {
+    current = path.join(current, part);
+    if (isSymlink(current)) {
+      throw new GateError(
+        `${description} ${current} is a symbolic link. The release ` +
+          "gate refuses to create or delete through a symlinked path; point CARGO_TARGET_DIR at a real directory.",
+      );
+    }
+  }
+}
+
+export function removeOwned(targetPath: string, ownedRoot: string): void {
+  if (targetPath.split(/[\\/]/).includes("..") || ownedRoot.split(/[\\/]/).includes("..")) {
+    throw new GateError(
+      `refusing to remove ${targetPath} under ${ownedRoot}: a path containing ` +
+        "'..' cannot be checked component by component",
+    );
+  }
+  const absolute = path.resolve(targetPath);
+  const root = path.resolve(ownedRoot);
+  if (absolute === root) {
+    throw new GateError(`refusing to remove ${absolute}: it is the owned root, not a child`);
+  }
+  const st = lstatIfExists(absolute);
+  if (st === null) {
+    return;
+  }
+  if (st.isSymbolicLink()) {
+    throw new GateError(
+      `refusing to remove ${absolute}: it is a symbolic link, not the directory this run created`,
+    );
+  }
+  refuseSymlinkAncestors(absolute, root, "cleanup path");
+  if (!isRelativeTo(fs.realpathSync(absolute), fs.realpathSync(root))) {
+    throw new GateError(
+      `refusing to remove ${absolute}: it is not under ${root}, the directory this run created`,
+    );
+  }
+  if (st.isDirectory()) {
+    fs.rmSync(absolute, { recursive: true, force: false });
+  } else {
+    fs.unlinkSync(absolute);
+  }
+}
+
+export function removeOwnedQuietly(targetPath: string, ownedRoot: string): void {
+  try {
+    removeOwned(targetPath, ownedRoot);
+  } catch (err) {
+    if (err instanceof GateError) {
+      process.stderr.write(`warning: could not remove ${targetPath}: ${err.message}\n`);
+    } else {
+      throw err;
+    }
+  }
+}
+
+// --------------------------------------------------------------------------
+// helpers
+// --------------------------------------------------------------------------
+
+export function manifestIdentity(manifest: string): { name: string; version: string } {
+  const document = parseToml(fs.readFileSync(manifest, "utf-8"));
+  const pkg = document["package"];
+  if (!isPlainObject(pkg)) {
+    throw new GateError(`${manifest} has no [package] table`);
+  }
+  const name = pkg["name"];
+  const version = pkg["version"];
+  if (typeof name !== "string" || typeof version !== "string") {
+    throw new GateError(
+      `${manifest} must carry a literal package name and version; a ` +
+        "workspace-inherited version cannot be released from a tag",
+    );
+  }
+  return { name, version };
+}
+
+export function resolveFrom(root: string, filePath: string): string {
+  return path.isAbsolute(filePath) ? filePath : path.join(root, filePath);
+}
+
+export function cargoHome(): string {
+  return process.env["CARGO_HOME"] || path.join(os.homedir(), ".cargo");
+}
+
+export function targetDir(root: string): string {
+  const configured = process.env["CARGO_TARGET_DIR"];
+  if (!configured) {
+    return path.join(root, "target");
+  }
+  return path.isAbsolute(configured) ? configured : path.join(root, configured);
+}
+
+function findCached(cacheDirs: string[], name: string, version: string): string {
+  const filename = `${name}-${version}.crate`;
+  for (const directory of cacheDirs) {
+    const candidate = path.join(directory, filename);
+    if (isRegularFile(candidate)) {
+      return candidate;
+    }
+  }
+  throw new GateError(
+    `${filename} is not in the Cargo download cache under ${cargoHome()}. ` +
+      "`cargo fetch --locked` should have fetched it; a private registry " +
+      "mirror without this crate cannot stage a release.",
+  );
+}
+
+export function sha256Buffer(data: Buffer): string {
+  return crypto.createHash("sha256").update(data).digest("hex");
+}
+
+export function sha256File(filePath: string): string {
+  return sha256Buffer(fs.readFileSync(filePath));
+}
+
+function run(command: string[], cwd: string): void {
+  console.log(`   $ ${command.join(" ")}`);
+  const result = spawnSync(command[0]!, command.slice(1), {
+    cwd,
+    stdio: "inherit",
+  });
+  if (result.status !== 0) {
+    throw new GateError(
+      `\`${command.join(" ")}\` exited ${result.status}. Nothing was ` +
+        "published. Fix the package, run the gate again, and only then tag.",
+    );
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function setsEqual(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) {
+    return false;
+  }
+  for (const item of a) {
+    if (!b.has(item)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+if (import.meta.main) {
+  const code = main(readCliArgv());
+  if (code !== 0) {
+    process.exitCode = code;
+  }
+}

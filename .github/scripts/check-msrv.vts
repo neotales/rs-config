@@ -1,0 +1,58 @@
+import fs from "node:fs";
+import process from "node:process";
+import { spawnSync } from "node:child_process";
+
+const REQUIRED_MSRV = "1.100";
+
+interface MetadataPackage {
+  name?: unknown;
+  rust_version?: unknown;
+}
+
+interface CargoMetadata {
+  packages?: unknown;
+}
+
+function main(): number {
+  let raw: string;
+  const metadataPath = process.env["CARGO_METADATA_FILE"];
+  if (metadataPath) {
+    raw = fs.readFileSync(metadataPath, "utf-8");
+  } else {
+    const result = spawnSync("cargo", ["metadata", "--no-deps", "--format-version", "1"], {
+      encoding: "utf-8",
+    });
+    if (result.status !== 0) {
+      process.stderr.write(result.stderr || "cargo metadata failed\n");
+      return result.status ?? 1;
+    }
+    raw = result.stdout;
+  }
+
+  const metadata = JSON.parse(raw) as CargoMetadata;
+  if (!Array.isArray(metadata.packages) || metadata.packages.length === 0) {
+    process.stderr.write("cargo metadata listed no packages\n");
+    return 1;
+  }
+
+  let failed = false;
+  for (const entry of metadata.packages) {
+    const pkg = entry as MetadataPackage;
+    const name = typeof pkg.name === "string" ? pkg.name : "<unknown>";
+    const declared = typeof pkg.rust_version === "string" ? pkg.rust_version : "";
+    console.log(`${name}: rust-version ${declared || "<unset>"}`);
+    if (declared !== REQUIRED_MSRV) {
+      console.log(
+        `::error::${name} must declare rust-version = "${REQUIRED_MSRV}", found ${declared || "<unset>"}.`,
+      );
+      failed = true;
+    }
+  }
+
+  return failed ? 1 : 0;
+}
+
+const code = main();
+if (code !== 0) {
+  process.exitCode = code;
+}

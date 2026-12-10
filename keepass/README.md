@@ -12,8 +12,8 @@ By [x0craft](https://github.com/x0craft).
 ## Install
 
 ```sh
-cargo add neotales-config@0.0.0-alpha.2
-cargo add neotales-config-keepass@0.0.0-alpha.2
+cargo add neotales-config@0.0.0-alpha.3
+cargo add neotales-config-keepass@0.0.0-alpha.3
 ```
 
 Add `--features reload` when using `Builder::build_reloadable`. Add
@@ -21,7 +21,7 @@ Add `--features reload` when using `Builder::build_reloadable`. Add
 `KdbxReadLimits`, or a custom `CredentialFactory`.
 
 ```sh
-cargo add neotales-config-keepass@0.0.0-alpha.2 --features reload
+cargo add neotales-config-keepass@0.0.0-alpha.3 --features reload
 ```
 
 ## What you can do 🔐

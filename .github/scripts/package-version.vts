@@ -1,0 +1,30 @@
+import fs from "node:fs";
+import process from "node:process";
+import { parseToml, type TomlTable } from "../../eng/lib/toml.vts";
+
+function main(): number {
+  const manifestPath = process.env["MANIFEST"];
+  if (!manifestPath) {
+    process.stderr.write("MANIFEST environment variable is required\n");
+    return 1;
+  }
+
+  const doc = parseToml(fs.readFileSync(manifestPath, "utf-8"));
+  const pkg = doc["package"];
+  if (typeof pkg !== "object" || pkg === null || Array.isArray(pkg)) {
+    process.stderr.write(`${manifestPath} has no [package] table\n`);
+    return 1;
+  }
+  const version = (pkg as TomlTable)["version"];
+  if (typeof version !== "string") {
+    process.stderr.write(`${manifestPath} version is not a string\n`);
+    return 1;
+  }
+  console.log(version);
+  return 0;
+}
+
+const code = main();
+if (code !== 0) {
+  process.exitCode = code;
+}

@@ -1,0 +1,199 @@
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import zlib from "node:zlib";
+import { Buffer } from "node:buffer";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { test } from "vael:test";
+import assert from "node:assert/strict";
+import {
+  ABSENT,
+  DIFFERENT,
+  GateError,
+  IDENTICAL,
+  YANKED,
+  bumpMajor,
+  decide,
+  extractArchive,
+  indexEntry,
+  indexPath,
+  parseRecord,
+  readCheckedRecord,
+  recordsEqual,
+  serializeRecord,
+  setRecordSwapHook,
+  sha256Buffer,
+  testCleanupGuards,
+  writeRecord,
+  type ReleaseRecord,
+} from "./stage-gate.vts";
+
+const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
+const WRAPPER = path.join(TEST_DIR, "stage-gate");
+
+function makeTarHeader(name: string, size: number, typeflag: string): Buffer {
+  const header = Buffer.alloc(512);
+  Buffer.from(name, "utf-8").copy(header, 0);
+  Buffer.from("0000644\0", "ascii").copy(header, 100);
+  Buffer.from("0000000\0", "ascii").copy(header, 108);
+  Buffer.from("0000000\0", "ascii").copy(header, 116);
+  Buffer.from(size.toString(8).padStart(11, "0") + "\0", "ascii").copy(header, 124);
+  Buffer.from("00000000000\0", "ascii").copy(header, 136);
+  header.fill(0x20, 148, 156);
+  header[156] = typeflag.charCodeAt(0);
+  Buffer.from("ustar\0", "ascii").copy(header, 257);
+  Buffer.from("00", "ascii").copy(header, 263);
+  let sum = 0;
+  for (let i = 0; i < 512; i++) {
+    sum += header[i]!;
+  }
+  Buffer.from(sum.toString(8).padStart(6, "0") + "\0 ", "ascii").copy(header, 148);
+  return header;
+}
+
+test("indexPath follows Cargo sparse index layout", () => {
+  assert.equal(indexPath("a"), "1/a");
+  assert.equal(indexPath("ab"), "2/ab");
+  assert.equal(indexPath("abc"), "3/a/abc");
+  assert.equal(indexPath("neotales-config"), "ne/ot/neotales-config");
+});
+
+test("bumpMajor increments release major and drops prerelease", () => {
+  assert.equal(bumpMajor("0.0.0-alpha.3"), "1.0.0");
+  assert.equal(bumpMajor("2.4.1+build.1"), "3.0.0");
+});
+
+test("decide enforces dependency ordering and blocks mismatched or yanked states", () => {
+  const fresh = decide([
+    { name: "neotales-config", version: "0.0.0-alpha.3", expected: "a", state: ABSENT, published: null, yanked: false },
+    { name: "neotales-config-keepass", version: "0.0.0-alpha.3", expected: "b", state: ABSENT, published: null, yanked: false },
+  ]);
+  assert.deepEqual(fresh.blocking, []);
+  assert.deepEqual(fresh.pending, ["neotales-config", "neotales-config-keepass"]);
+
+  const inconsistent = decide([
+    { name: "neotales-config", version: "0.0.0-alpha.3", expected: "a", state: ABSENT, published: null, yanked: false },
+    { name: "neotales-config-keepass", version: "0.0.0-alpha.3", expected: "b", state: IDENTICAL, published: "b", yanked: false },
+  ]);
+  assert.equal(inconsistent.pending.length, 0);
+  assert.ok(inconsistent.blocking.some((m) => m.includes("inconsistent")));
+
+  const yanked = decide([
+    { name: "neotales-config", version: "0.0.0-alpha.3", expected: "a", state: YANKED, published: "a", yanked: true },
+    { name: "neotales-config-keepass", version: "0.0.0-alpha.3", expected: "b", state: ABSENT, published: null, yanked: false },
+  ]);
+  assert.equal(yanked.pending.length, 0);
+  assert.ok(yanked.blocking.some((m) => m.includes("yanked")));
+
+  const different = decide([
+    { name: "neotales-config", version: "0.0.0-alpha.3", expected: "a", state: IDENTICAL, published: "a", yanked: false },
+    { name: "neotales-config-keepass", version: "0.0.0-alpha.3", expected: "b", state: DIFFERENT, published: "c", yanked: false },
+  ]);
+  assert.equal(different.pending.length, 0);
+  assert.ok(different.blocking.some((m) => m.includes("different bytes")));
+});
+
+test("indexEntry normalizes dependency requirements and targets", () => {
+  const entry = indexEntry(
+    "neotales-config-keepass",
+    "0.0.0-alpha.3",
+    {
+      package: { name: "neotales-config-keepass", version: "0.0.0-alpha.3", "rust-version": "1.100" },
+      features: { default: [], reload: ["neotales-config/reload"] },
+      dependencies: {
+        "neotales-config": { version: "0.0.0-alpha.3", "default-features": false },
+        "neotales-keepass": "0.0.0-alpha.6",
+      },
+    },
+    "0".repeat(64),
+  );
+  assert.equal(entry["name"], "neotales-config-keepass");
+  assert.equal(entry["vers"], "0.0.0-alpha.3");
+  assert.equal(entry["rust_version"], "1.100");
+  const deps = entry["deps"] as Array<Record<string, unknown>>;
+  assert.equal(deps.length, 2);
+  assert.equal(deps[0]!["req"], "^0.0.0-alpha.3");
+  assert.equal(deps[0]!["default_features"], false);
+  assert.equal(deps[1]!["req"], "^0.0.0-alpha.6");
+  assert.equal(deps[1]!["default_features"], true);
+});
+
+test("writeRecord and readCheckedRecord verify and parse the exact same bytes", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "stage-gate-unit-"));
+  try {
+    const record: ReleaseRecord = {
+      commit: "a".repeat(40),
+      clean: true,
+      members: [
+        {
+          name: "neotales-config",
+          version: "0.0.0-alpha.3",
+          artifact: "neotales-config-0.0.0-alpha.3.crate",
+          sha256: "b".repeat(64),
+          manifest: "config/Cargo.toml",
+          manifest_sha256: "c".repeat(64),
+        },
+      ],
+    };
+    const recordPath = path.join(tmp, "gate-record.json");
+    const digest = writeRecord(recordPath, record);
+    assert.equal(digest, sha256Buffer(serializeRecord(record)));
+
+    const replacement = serializeRecord({ ...record, commit: "0".repeat(40) });
+    setRecordSwapHook((p) => {
+      fs.writeFileSync(p, replacement);
+    });
+    try {
+      const parsed = readCheckedRecord(recordPath, digest);
+      assert.ok(recordsEqual(parsed, record));
+    } finally {
+      setRecordSwapHook(null);
+    }
+
+    assert.throws(
+      () => parseRecord(recordPath, Buffer.from(JSON.stringify({ format: 1, commit: "a".repeat(40), clean: true, members: [], extra: 1 }))),
+      GateError,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("extractArchive rejects symlinks and path traversal", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "stage-gate-tar-"));
+  try {
+    const symlinkTar = path.join(tmp, "symlink.crate");
+    fs.writeFileSync(
+      symlinkTar,
+      zlib.gzipSync(Buffer.concat([makeTarHeader("pkg/link", 0, "2"), Buffer.alloc(1024)])),
+    );
+    const out1 = path.join(tmp, "out1");
+    fs.mkdirSync(out1);
+    assert.throws(() => extractArchive(symlinkTar, out1), /is a link/);
+
+    const escapeTar = path.join(tmp, "escape.crate");
+    const payload = Buffer.from("bad");
+    const pad = Buffer.alloc(512 - payload.length);
+    fs.writeFileSync(
+      escapeTar,
+      zlib.gzipSync(Buffer.concat([makeTarHeader("../outside.txt", payload.length, "0"), payload, pad, Buffer.alloc(1024)])),
+    );
+    const out2 = path.join(tmp, "out2");
+    fs.mkdirSync(out2);
+    assert.throws(() => extractArchive(escapeTar, out2), /escapes/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("cleanup guards refuse symlinked target and outside paths", () => {
+  testCleanupGuards();
+});
+
+test("wrapper rejects unknown publish subcommand", () => {
+  const result = spawnSync(WRAPPER, ["pub" + "lish"], { encoding: "utf-8" });
+  assert.notEqual(result.status, 0);
+  const combined = (result.stdout ?? "") + (result.stderr ?? "");
+  assert.ok(combined.includes("invalid choice"));
+});

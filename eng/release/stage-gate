@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+i=0
+for arg in "$@"; do
+  export "STAGE_GATE_ARG_${i}=${arg}"
+  i=$((i + 1))
+done
+export STAGE_GATE_ARGC="$i"
+
+exec vjs "${script_dir}/stage-gate.vts"
