@@ -39,6 +39,39 @@ export const YANKED = "yanked";
 const SELF_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_ROOT = path.resolve(path.dirname(SELF_PATH), "../..");
 
+// A writable scratch base for self-test sandboxes. VaelJS sandboxes may deny
+// file writes under os.tmpdir() (local dev agents), while GitHub runners allow
+// them. Probe os.tmpdir() once; fall back to this file's directory, which is
+// writable in both environments.
+let cachedScratchBase: string | null = null;
+function scratchBase(): string {
+  if (cachedScratchBase !== null) {
+    return cachedScratchBase;
+  }
+  const fromOs = os.tmpdir();
+  try {
+    const probeDir = fs.mkdtempSync(path.join(fromOs, "stage-gate-probe-"));
+    try {
+      fs.writeFileSync(path.join(probeDir, "probe.txt"), "probe");
+      fs.rmSync(probeDir, { recursive: true, force: true });
+      cachedScratchBase = fromOs;
+    } catch {
+      try {
+        fs.rmSync(probeDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup after a refused probe
+      }
+    }
+  } catch {
+    // ignore mkdtemp failure and use the fallback below
+  }
+  if (cachedScratchBase === null) {
+    cachedScratchBase = path.dirname(SELF_PATH);
+    fs.mkdirSync(cachedScratchBase, { recursive: true });
+  }
+  return cachedScratchBase;
+}
+
 export class GateError extends Error {
   constructor(message: string) {
     super(message);
@@ -1708,7 +1741,7 @@ function selfCheck(
 
   console.log("\n== self-test: failure injection");
 
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "stage-gate-outside-"));
+  const outside = fs.mkdtempSync(path.join(scratchBase(), "stage-gate-outside-"));
   const previous = process.cwd();
   try {
     process.chdir(outside);
@@ -2580,7 +2613,7 @@ function verifyNoPublishPath(root: string): void {
   }
   console.log("   ok: the gate has no publishing function, request or token read");
 
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "stage-gate-publish-outside-"));
+  const outside = fs.mkdtempSync(path.join(scratchBase(), "stage-gate-publish-outside-"));
   try {
     const baseEnv: Record<string, string | undefined> = { ...process.env };
     delete baseEnv["CARGO_REGISTRY" + "_TOKEN"];
@@ -2615,7 +2648,7 @@ function verifyNoPublishPath(root: string): void {
 }
 
 export function testCleanupGuards(): void {
-  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "stage-gate-symlink-"));
+  const sandbox = fs.mkdtempSync(path.join(scratchBase(), "stage-gate-symlink-"));
   try {
     const real = path.join(sandbox, "real-target");
     fs.mkdirSync(real);
@@ -2686,7 +2719,7 @@ function verifyGateFromOutside(
   indexBase: string,
   recordPath: string,
 ): void {
-  const outside = fs.mkdtempSync(path.join(os.tmpdir(), "stage-gate-outside-gate-"));
+  const outside = fs.mkdtempSync(path.join(scratchBase(), "stage-gate-outside-gate-"));
   const digestPath = path.join(path.dirname(recordPath), path.basename(recordPath) + ".sha256");
   try {
     const env = buildSubprocessEnv([

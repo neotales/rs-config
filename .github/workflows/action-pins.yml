@@ -1,9 +1,10 @@
 name: action-pins
 
-# A floating `uses:` is a dependency that updates itself. Every third-party
-# action is pinned to a 40-character commit SHA, with the tag in a trailing
-# comment so a reader can tell what the SHA is. Local actions (`./...`) are
-# part of this repository and need no pin.
+# A floating `uses:` or `image:` is a dependency that updates itself. Every
+# third-party action is pinned to a 40-character commit SHA with a trailing
+# version comment, and every container/service image is pinned to a full
+# `@sha256:` 64-hex digest. Local actions (`./...`) are part of this repository
+# and need no pin.
 
 on:
   push:
@@ -32,9 +33,11 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-vjs
 
-      - name: Check every uses pin
+      - name: Check every uses and image pin
         shell: bash
         run: vjs .github/scripts/check-action-pins.vts

@@ -1,18 +1,18 @@
 name: release
 
-# Publishing is driven by a `v*` tag, never by a branch. The tag must equal `v`
-# plus the version in every crate manifest (`config/Cargo.toml` and
-# `keepass/Cargo.toml`), so the released artifacts match a named commit.
+# Publishing is driven by a pushed tag, never by a branch or manual dispatch.
+# The tag must equal `v` plus the version in both manifests, so the thing that
+# ran is a thing that can be named.
 #
 # Trusted publishing: the publish job asks crates.io for a short-lived token
 # over OIDC. There is no CARGO_REGISTRY_TOKEN secret in this repository.
-# crates.io cannot bootstrap a brand-new crate over OIDC, so the first publish
-# of a new crate uses ~/work/rs/publish.sh manually. See RELEASE.md.
+# crates.io cannot bootstrap a crate this way. The first publish of a new crate
+# is manual, through ~/work/rs/publish.sh. See RELEASE.md.
 #
 # The publish job sets no GitHub environment on purpose. The trusted publisher
-# saved on crates.io has an empty environment, and crates.io compares that field
-# with the job's, so an environment on either side alone fails the token
-# exchange.
+# saved on crates.io for this organisation has an empty environment, and
+# crates.io compares that field with the job's, so an environment on either side
+# alone fails the token exchange.
 
 on:
   push:
@@ -31,14 +31,22 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # Runs on both triggers. On workflow_dispatch this job runs checks, doctests,
-  # and the staged packaging gate without publishing.
+  # Runs on both triggers. On workflow_dispatch this job is a read-only
+  # verification run (with `version` when dispatched on a tag); `publish` never
+  # runs from workflow_dispatch.
   check:
     name: pre-publish checks
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      config_sha256: ${{ steps.archives.outputs.config_sha256 }}
+      keepass_sha256: ${{ steps.archives.outputs.keepass_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -46,20 +54,36 @@ jobs:
 
       - uses: ./.github/actions/setup-vjs
 
+      # `cargo fmt` takes `--all`, which is the workspace spelling; it has no
+      # `--workspace` flag.
       - name: Format
         run: cargo fmt --all -- --check
 
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Clippy (no default features)
+        run: cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
 
-      - name: Test
-        run: cargo test --workspace --all-targets --all-features
+      - name: Clippy (all features)
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-      - name: Test without default features
-        run: cargo test --workspace --all-targets --no-default-features
+      - name: Test (no default features)
+        run: cargo test --locked --workspace --all-targets --no-default-features
 
-      - name: Doctests
-        run: cargo test --workspace --doc --all-features
+      - name: Test (all features)
+        run: cargo test --locked --workspace --all-targets --all-features
+
+      # `--all-targets` skips doctests, so they are a step of their own. Every
+      # job that runs tests runs them, including this one, because a doctest
+      # that no longer compiles is a broken crate on crates.io.
+      - name: Doctests (no default features)
+        run: cargo test --locked --workspace --doc --no-default-features
+
+      - name: Doctests (all features)
+        run: cargo test --locked --workspace --doc --all-features
+
+      - name: Documentation
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --locked --workspace --all-features --no-deps
 
       - name: Package the group against a staged registry
         id: gate
@@ -82,102 +106,292 @@ jobs:
             --expected-record-sha256 "$EXPECTED_RECORD_SHA256" \
             --artifact-dir target/package
 
+      - name: Verify archive contents and record digests
+        id: archives
+        run: |
+          set -euo pipefail
+          meta=$(cargo metadata --locked --no-deps --format-version 1)
+          version=$(jq -er '.packages[] | select(.name == "neotales-config") | .version' <<<"$meta")
+          keepass_version=$(jq -er '.packages[] | select(.name == "neotales-config-keepass") | .version' <<<"$meta")
+          if [[ "$version" != "$keepass_version" ]]; then
+            echo "::error::crate versions differ: neotales-config=${version}, neotales-config-keepass=${keepass_version}"
+            exit 1
+          fi
+          for pkg in neotales-config neotales-config-keepass; do
+            crate="target/package/${pkg}-${version}.crate"
+            if [[ ! -f "$crate" ]]; then
+              echo "::error::missing packaged crate archive ${crate}"
+              exit 1
+            fi
+            listing=$(tar -tzf "$crate")
+            for required in LICENSE.md README.md; do
+              if ! grep -Fxq "${pkg}-${version}/${required}" <<<"$listing"; then
+                echo "::error::${crate} is missing ${pkg}-${version}/${required}"
+                exit 1
+              fi
+            done
+          done
+          config_sha256=$(sha256sum "target/package/neotales-config-${version}.crate" | awk '{print $1}')
+          keepass_sha256=$(sha256sum "target/package/neotales-config-keepass-${version}.crate" | awk '{print $1}')
+          echo "neotales-config-${version}.crate sha256: ${config_sha256}"
+          echo "neotales-config-keepass-${version}.crate sha256: ${keepass_sha256}"
+          {
+            echo "config_sha256=${config_sha256}"
+            echo "keepass_sha256=${keepass_sha256}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Test unpacked core package standalone
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/core-packages"
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "neotales-config") | .version')
+          tar -xzf "target/package/neotales-config-${version}.crate" -C "$RUNNER_TEMP/core-packages"
+          (
+            cd "$RUNNER_TEMP/core-packages/neotales-config-${version}"
+            cargo test --all-features
+            cargo test --doc --all-features
+          )
+
   version:
     name: tag matches the crate version
     if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-version
+          use-cache: "false"
 
       - uses: ./.github/actions/setup-vjs
 
-      - name: Compare the tag with every crate manifest
+      - name: Check workflow action pins
+        run: vjs .github/scripts/check-action-pins.vts
+
+      - name: Check declared MSRV
+        run: vjs .github/scripts/check-msrv.vts
+
+      - name: Compare the tag with all manifests
+        id: version
         env:
           TAG: ${{ github.ref_name }}
         run: vjs .github/scripts/check-release-tag.vts
 
+      - name: Verify annotated tag and dev ancestry
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! git show-ref --verify --quiet "refs/tags/${TAG}"; then
+            echo "::error::missing ref refs/tags/${TAG}"
+            exit 1
+          fi
+          tag_type=$(git cat-file -t "refs/tags/${TAG}")
+          if [[ "$tag_type" != "tag" ]]; then
+            echo "::error::refs/tags/${TAG} is ${tag_type}, expected an annotated tag"
+            exit 1
+          fi
+          if ! git show-ref --verify --quiet "refs/remotes/origin/dev"; then
+            echo "::error::missing ref refs/remotes/origin/dev"
+            exit 1
+          fi
+          tag_commit=$(git rev-parse --verify "refs/tags/${TAG}^{commit}")
+          head_commit=$(git rev-parse --verify HEAD)
+          if [[ "$tag_commit" != "$head_commit" ]]; then
+            echo "::error::tagged commit ${tag_commit} does not match checkout HEAD ${head_commit}"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$tag_commit" origin/dev; then
+            echo "::error::tagged commit ${tag_commit} is not an ancestor of origin/dev"
+            exit 1
+          fi
+          echo "verified annotated tag ${TAG} (${tag_commit}) matches HEAD and is on origin/dev"
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+
+  security:
+    name: tagged security checks
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: release-security
+
+      - name: Install cargo-deny 0.20.2
+        run: cargo install cargo-deny --version 0.20.2 --locked
+
+      - name: Install cargo-audit 0.22.2
+        run: cargo install cargo-audit --version 0.22.2 --locked
+
+      - name: Check lockfile advisories and yanked crates
+        run: cargo audit --deny yanked --file Cargo.lock
+
+      - name: Check advisories, licences, bans, and sources
+        run: cargo deny --locked check
+
   publish:
     name: publish to crates.io
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [check, version]
-    runs-on: ubuntu-latest
+    needs: [check, version, security]
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     # No GitHub environment, deliberately. The trusted publisher stored on
-    # crates.io has an empty environment, and crates.io compares that field with
-    # the job's. Setting `environment:` here makes the OIDC token exchange fail.
+    # crates.io for this organisation has an empty environment, and crates.io
+    # compares that field with the job's. Setting `environment: release` here
+    # makes the OIDC token exchange fail with no other symptom. If someone ever
+    # does set an environment name on crates.io, this job must set that exact
+    # name. See RELEASE.md.
     permissions:
       id-token: write
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: release-publish
+          use-cache: "false"
 
-      - uses: ./.github/actions/setup-vjs
+      # Package without building or running dependency scripts before OIDC
+      # auth, and bind the resulting tarballs byte-for-byte to the digests
+      # produced by the no-OIDC check job.
+      - name: Verify deterministic packages match checked digests
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          EXPECTED_CONFIG_SHA256: ${{ needs.check.outputs.config_sha256 }}
+          EXPECTED_KEEPASS_SHA256: ${{ needs.check.outputs.keepass_sha256 }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$VERSION" || -z "$EXPECTED_CONFIG_SHA256" || -z "$EXPECTED_KEEPASS_SHA256" ]]; then
+            echo "::error::missing version or checked package digests from upstream jobs"
+            exit 1
+          fi
+          cargo package --workspace --locked --no-verify
+          actual_config_sha256=$(sha256sum "target/package/neotales-config-${VERSION}.crate" | awk '{print $1}')
+          actual_keepass_sha256=$(sha256sum "target/package/neotales-config-keepass-${VERSION}.crate" | awk '{print $1}')
+          if [[ "$actual_config_sha256" != "$EXPECTED_CONFIG_SHA256" ]]; then
+            echo "::error::neotales-config-${VERSION}.crate digest mismatch: expected ${EXPECTED_CONFIG_SHA256}, got ${actual_config_sha256}"
+            exit 1
+          fi
+          if [[ "$actual_keepass_sha256" != "$EXPECTED_KEEPASS_SHA256" ]]; then
+            echo "::error::neotales-config-keepass-${VERSION}.crate digest mismatch: expected ${EXPECTED_KEEPASS_SHA256}, got ${actual_keepass_sha256}"
+            exit 1
+          fi
+          echo "verified deterministic digests match check job outputs"
 
+      # Fails when the crate does not exist on crates.io yet, or when the
+      # trusted publisher does not match this repository, this workflow file and
+      # an empty environment. That is the intended failure: there is nothing to
+      # fall back to, and no token to widen. See RELEASE.md for the first
+      # publish.
       - name: Exchange the OIDC token for a crates.io token
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       # One exchange covers every crate in this repository whose trusted
-      # publisher matches release.yml and an empty environment. Publish
-      # neotales-config first, then retry neotales-config-keepass while the
-      # index catches up. A re-run skips a version already on crates.io.
-      - name: Publish workspace crates in dependency order
+      # publisher matches release.yml and an empty environment. crates.io puts
+      # each matching crate id on that token. A missing config rejects that
+      # crate only; do not treat that as index lag.
+      #
+      # Publish neotales-config before neotales-config-keepass, passing
+      # --no-verify so zero build scripts, proc macros, or test binaries run
+      # while CARGO_REGISTRY_TOKEN is in scope. On HTTP 200 (pre-check or retry),
+      # confirm the registry record is not yanked and matches the checked
+      # archive SHA-256. Do not republish, and do not delete or move the tag.
+      - name: Publish both crates
         env:
+          VERSION: ${{ needs.version.outputs.version }}
+          EXPECTED_CONFIG_SHA256: ${{ needs.check.outputs.config_sha256 }}
+          EXPECTED_KEEPASS_SHA256: ${{ needs.check.outputs.keepass_sha256 }}
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           set -euo pipefail
 
-          version_of() {
-            MANIFEST="$1" vjs .github/scripts/package-version.vts
+          registry_lookup() {
+            local crate="$1" version="$2" out_file="$3" code
+            code=$(curl -sS -o "$out_file" -w '%{http_code}' \
+              -H 'User-Agent: neotales-release (https://github.com/neotales)' \
+              "https://crates.io/api/v1/crates/${crate}/${version}") || return 1
+            printf '%s' "$code"
           }
 
-          registry_has() {
-            local crate="$1" version="$2" code
-            code=$(curl -sS -o /dev/null -w '%{http_code}' \
-              -H 'User-Agent: neotales-release (https://github.com/neotales)' \
-              "https://crates.io/api/v1/crates/${crate}/${version}" || echo 000)
-            [ "$code" = "200" ]
+          verify_registry_match() {
+            local crate="$1" version="$2" expected_sha256="$3" body_file="$4" yanked checksum
+            yanked=$(jq -er 'if (.version.yanked | type) == "boolean" then (.version.yanked | tostring) else error("missing boolean .version.yanked") end' "$body_file") || {
+              echo "::error::invalid crates.io JSON for ${crate} ${version}: missing yanked field"
+              return 1
+            }
+            checksum=$(jq -er 'if (.version.checksum | type) == "string" then .version.checksum else error("missing string .version.checksum") end' "$body_file") || {
+              echo "::error::invalid crates.io JSON for ${crate} ${version}: missing checksum field"
+              return 1
+            }
+            if [[ "$yanked" != "false" ]]; then
+              echo "::error::${crate} ${version} on crates.io is yanked (yanked=${yanked})"
+              return 1
+            fi
+            if [[ "$checksum" != "$expected_sha256" ]]; then
+              echo "::error::${crate} ${version} checksum mismatch on crates.io: expected ${expected_sha256}, got ${checksum}"
+              return 1
+            fi
           }
 
           publish_crate() {
-            local package="$1" manifest="$2"
-            local version attempt output status
-            version=$(version_of "$manifest")
-            if registry_has "$package" "$version"; then
-              echo "$package $version is already on crates.io; not publishing again"
+            local package="$1" expected_sha256="$2" version="$VERSION" status body_file
+            body_file="${RUNNER_TEMP}/${package}-${version}.json"
+            status=$(registry_lookup "$package" "$version" "$body_file") || { echo "::error::registry lookup failed"; return 1; }
+            if [[ "$status" == 200 ]]; then
+              verify_registry_match "$package" "$version" "$expected_sha256" "$body_file" || return 1
+              echo "$package $version is already on crates.io with matching sha256 and not yanked; not publishing again"
               return 0
+            elif [[ "$status" != 404 ]]; then
+              echo "::error::unexpected crates.io HTTP status $status"
+              return 1
             fi
             for attempt in $(seq 1 15); do
               set +e
-              output=$(cargo publish -p "$package" --locked 2>&1)
-              status=$?
+              output=$(cargo publish -p "$package" --locked --no-verify 2>&1); result=$?
               set -e
               printf '%s\n' "$output"
-              if [ "$status" -eq 0 ]; then
-                echo "uploaded $package $version"
-                return 0
+              if [[ $result == 0 ]]; then return 0; fi
+              if grep -Fq 'already uploaded' <<<"$output"; then
+                status=$(registry_lookup "$package" "$version" "$body_file") || { echo "::error::registry lookup failed after upload"; return 1; }
+                if [[ "$status" == 200 ]]; then
+                  verify_registry_match "$package" "$version" "$expected_sha256" "$body_file" || return 1
+                  return 0
+                fi
+                echo "::error::upload not confirmed by crates.io (HTTP $status)"
+                return 1
               fi
-              if printf '%s\n' "$output" | grep -F 'already uploaded' >/dev/null; then
-                echo "$package $version already uploaded; not publishing again"
-                return 0
-              fi
-              if printf '%s\n' "$output" | grep -F 'failed to select a version for the requirement' >/dev/null \
-                || printf '%s\n' "$output" | grep -Eiq '429|rate limit|too many requests'; then
-                echo "retryable publish failure for $package (attempt $attempt); waiting 20s"
-                sleep 20
-                continue
-              fi
-              echo "publish of $package failed"
+              if grep -Eiq '429|rate limit|too many requests' <<<"$output"; then sleep 20; continue; fi
+              if [[ "$package" != neotales-config ]] && {
+                grep -Fq 'no matching package named `neotales-config` found' <<<"$output" ||
+                { grep -Fq 'failed to select a version for the requirement' <<<"$output" &&
+                  grep -Fq "candidate versions found which didn't match" <<<"$output" &&
+                  { grep -Fq '`neotales-config = ' <<<"$output" || grep -Fq '`neotales-config`' <<<"$output"; }; }
+              }; then sleep 20; continue; fi
               return 1
             done
-            echo "publish of $package did not succeed after retries"
+            echo "::error::publish of $package did not succeed after retries"
             return 1
           }
 
-          publish_crate neotales-config config/Cargo.toml
-          publish_crate neotales-config-keepass keepass/Cargo.toml
+          publish_crate neotales-config "$EXPECTED_CONFIG_SHA256"
+          publish_crate neotales-config-keepass "$EXPECTED_KEEPASS_SHA256"

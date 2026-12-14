@@ -1,24 +1,27 @@
-# Releasing
+# Releasing rs-config
 
-Publishing runs from [release.yml](.github/workflows/release.yml). It is driven by a `v*` tag and
-authenticates with a short-lived crates.io token obtained over OIDC. There is no
-`CARGO_REGISTRY_TOKEN` secret in this repository.
+The two crates share a release version and ship from one annotated `vVERSION` tag:
+`neotales-config` (`config/`) and `neotales-config-keepass` (`keepass/`).
+Publishing runs from `.github/workflows/release.yml` using short-lived crates.io tokens
+exchanged over OIDC. There is no `CARGO_REGISTRY_TOKEN` secret in this repository.
 
 ## The version rule
 
-The tag is `v` plus the version in every member manifest. Tag `v0.3.1` publishes the group only if
-`config/Cargo.toml` and `keepass/Cargo.toml` both say `version = "0.3.1"`. The `version` job fails
-if any manifest disagrees or differs from the tag.
+Set `version = "VERSION"` in both `config/Cargo.toml` and `keepass/Cargo.toml`,
+update the sibling dependency in `keepass/Cargo.toml` to
+`neotales-config = { version = "=VERSION", path = "../config", ... }`, and regenerate `Cargo.lock`
+(e.g. `cargo check --locked --workspace --all-features` or `cargo update --workspace`).
+Non-prerelease releases (`X.Y.Z` without `-` or `+`) must also resolve with zero prerelease
+normal dependencies across the entire workspace graph.
 
-This workspace ships two crates at the group version: `neotales-config` in `config/` and
-`neotales-config-keepass` in `keepass/`. `neotales-config-keepass` depends on `neotales-config` by
-version as well as by path, so `neotales-config` always publishes first.
+## Preflight
 
-Because `neotales-config` at a new version is not on crates.io before release, `cargo publish -p
-neotales-config-keepass --dry-run` cannot resolve it directly. Use `eng/release/stage-gate`
-to package and verify the full group against a local staged registry built from `Cargo.lock`:
+Run the [locked workspace gates](AGENTS.md#checks), including `cargo audit --deny yanked --file Cargo.lock`,
+`cargo deny --locked check`, the zero-prerelease normal dependency check, and the VaelJS policy
+scripts. From a clean tree, verify packaging against the staged registry:
 
 ```sh
+cargo package --workspace --locked
 ./eng/release/stage-gate gate \
   --record target/package/gate-record.json \
   --record-sha256-out target/package/gate-record.sha256
@@ -29,98 +32,111 @@ RECORD_SHA256=$(cat target/package/gate-record.sha256)
   --artifact-dir target/package
 ```
 
-The one exception to tag-driven publishing is a brand-new crate's first version, which is uploaded
-manually once before OIDC trusted publishing can be configured.
+`cargo package --workspace --locked` stages `neotales-config` locally so
+`neotales-config-keepass` is verified against the unreleased sibling version. Confirm that every
+archive includes `README.md` and `LICENSE.md`, unpack `target/package/neotales-config-VERSION.crate`
+into scoped scratch under `${NEOTALES_WORK_DIR:-$HOME/work}/tmp/rs-config/`, run
+`cargo test --all-features` and `cargo test --doc --all-features` there, and remove the unpacked
+directory.
 
-## First publish of a new crate
+On an unreleased version, `cargo publish -p neotales-config --dry-run --locked` succeeds, while
+`cargo publish -p neotales-config-keepass --dry-run --locked` is expected to fail only because
+`neotales-config =VERSION` is not in the crates.io index yet. Any compile or manifest error is a
+real failure. The `stage-gate gate` gives the same guarantee without contacting crates.io for
+resolution and records the artifact digests preflight will enforce.
 
-crates.io trusted publishing cannot create a new crate. The OIDC exchange requires a crate that
-already exists on crates.io with a trusted publisher configured on it.
+Review, commit, and push the verified commit to `dev`. Create an annotated tag and push it:
 
-The first version of a new crate is `0.0.0-alpha.0`. The first upload runs through
-`/home/dev/work/rs/publish.sh <dir>`. Only `system-admin` handles the token and invokes `publish.sh`;
-no token enters this repository or shell history.
+```sh
+SSH_AUTH_SOCK=/run/user/1000/ssh-agent.socket git push origin dev
+git tag -a v0.1.0 -m "0.1.0"
+SSH_AUTH_SOCK=/run/user/1000/ssh-agent.socket git push origin v0.1.0
+```
 
-1. Set `version = "0.0.0-alpha.0"` in `config/Cargo.toml` and `keepass/Cargo.toml`, run
-   `cargo build` so `Cargo.lock` matches, and commit on a clean working tree.
-2. Run `./eng/release/stage-gate gate` and `./eng/release/stage-gate preflight` to verify both crates package together
-   and confirm `0.0.0-alpha.0` is `absent` on crates.io.
-3. Upload the core crate first, then verify it is live on crates.io before uploading the provider:
+## Tagged publish
 
-   ```sh
-   ~/work/rs/publish.sh config
-   ```
+When a `v*` tag is pushed, `release.yml` runs four jobs on pinned `ubuntu-24.04` runners:
 
-   Wait for the index entry and confirm the downloaded `.crate` matches the recorded gate digest:
+1. **`version`** (no OIDC token, `contents: read`): checks out full history (`fetch-depth: 0`) without build cache (`use-cache: "false"`), verifies pinned workflow actions (`vjs .github/scripts/check-action-pins.vts`) and MSRV (`vjs .github/scripts/check-msrv.vts`), executes `vjs .github/scripts/check-release-tag.vts`, and on `push` to `refs/tags/v*` verifies tag provenance:
+   - Exactly `neotales-config` and `neotales-config-keepass` are publishable workspace crates.
+   - Both carry the identical non-prerelease version matching `vVERSION`.
+   - `neotales-config-keepass` declares a normal dependency on `neotales-config` with `=VERSION`
+     and the canonical workspace path.
+   - `cargo metadata --locked --all-features --format-version 1` resolves zero prerelease versions
+     in the normal dependency graph.
+   - `refs/tags/vVERSION` is an annotated tag (`git cat-file -t` equals `tag`), not a lightweight
+     tag, its target commit matches checkout `HEAD`, and it is an ancestor of `origin/dev`.
+2. **`check`** (no OIDC token, `contents: read`): runs format, clippy (`--no-default-features` and
+   `--all-features`), tests (`--no-default-features` and `--all-features`), doctests
+   (`--no-default-features` and `--all-features`), rustdoc (`-D warnings`),
+   `./eng/release/stage-gate gate` with a signed-digest record, `preflight` on
+   `workflow_dispatch`, asserts that both packaged `.crate` archives contain
+   `LICENSE.md` and `README.md`, records their SHA-256 digests (`config_sha256` and
+   `keepass_sha256`) as job outputs, and runs standalone unpacked `neotales-config` tests and
+   doctests.
+3. **`security`** (no OIDC token, `contents: read`): runs `cargo audit --deny yanked --file Cargo.lock`
+   and `cargo deny --locked check` on the exact tagged commit.
+4. **`publish`**: requires `check`, `version`, and `security`, and runs **only** when
+   `github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')`. A manual
+   `workflow_dispatch` run, even on a release tag, is strictly a read-only verification run and
+   never publishes.
 
-   ```sh
-   version=$(MANIFEST=config/Cargo.toml vjs .github/scripts/package-version.vts)
-   curl -fsSL -o "/tmp/neotales-config-$version.crate" \
-     "https://static.crates.io/crates/neotales-config/neotales-config-$version.crate"
-   ./eng/release/stage-gate state --manifest config/Cargo.toml --artifact-dir /tmp
-   ```
+The `publish` job sets `use-cache: "false"` so it never restores or saves Rust build caches and sets
+no GitHub `environment` (matching crates.io trusted publisher settings with an empty environment).
+Before exchanging the OIDC token, it runs `cargo package --workspace --locked --no-verify` (which
+executes zero build scripts, proc macros, or test binaries) and verifies that the resulting `.crate`
+archives match the exact `config_sha256` and `keepass_sha256` digests produced by `check`. Only
+then does it request a short-lived token via `rust-lang/crates-io-auth-action`, and it publishes in
+dependency order with `cargo publish -p ... --locked --no-verify` so zero dependency build scripts,
+proc macros, or compiled test binaries execute while `CARGO_REGISTRY_TOKEN` is in scope:
 
-4. Upload the provider crate second, then verify its downloaded `.crate` matches as well:
+1. `neotales-config`
+2. `neotales-config-keepass` (retrying index propagation lag and 429 rate limits)
 
-   ```sh
-   ~/work/rs/publish.sh keepass
-   ```
+Workflow checks such as the annotated-tag and `origin/dev` ancestry gates are defense in depth.
+GitHub server-side branch and tag rulesets (protecting `dev` and `v*` tags) and crates.io
+trusted-publisher repository, workflow, and environment bindings are the authoritative server-side
+enforcement controls.
 
-   ```sh
-   version=$(MANIFEST=keepass/Cargo.toml vjs .github/scripts/package-version.vts)
-   curl -fsSL -o "/tmp/neotales-config-keepass-$version.crate" \
-     "https://static.crates.io/crates/neotales-config-keepass/neotales-config-keepass-$version.crate"
-   ./eng/release/stage-gate state --manifest keepass/Cargo.toml --artifact-dir /tmp
-   ```
+## Historical first publish (`0.0.0-alpha.0`)
 
-5. Configure the Trusted Publisher on crates.io for both `neotales-config` and
-   `neotales-config-keepass`:
-   - Publisher: GitHub
-   - Repository owner: `neotales`
-   - Repository name: `rs-config`
-   - Workflow filename: `release.yml`
-   - Environment: leave empty
-6. Enable **Trusted Publishing Only** on both crates once the publisher is saved so long-lived API
-   tokens cannot publish later versions.
-7. Bump to the next version when ready and let `v*` tags trigger `release.yml`. Do not run
-   `publish.sh` for these crates again.
+crates.io trusted publishing cannot create a brand-new crate. Both crates were bootstrapped at
+`0.0.0-alpha.0` through `/home/dev/work/rs/publish.sh <dir>` (`config` first, then
+`keepass`) and configured with Trusted Publishing Only mode on crates.io (owner `neotales`,
+repository `rs-config`, workflow `release.yml`, empty environment). Do not run `publish.sh` for
+these crates again; all releases from `0.1.0` onward publish from annotated `v*` tags.
 
-## Later releases
+## Recovering a partial release
 
-1. Bump the version in `config/Cargo.toml`, `keepass/Cargo.toml`, and `keepass/Cargo.toml`'s
-   `neotales-config` dependency, then run `cargo build` and commit the manifests and `Cargo.lock`.
-2. Push `dev`.
-3. Tag the release commit `vX.Y.Z` and push the tag:
+Distinguish a registry `404` (version absent) from other HTTP failures. On HTTP `200` (either on
+the pre-upload lookup or after an `"already uploaded"` response), the `publish` job parses the
+crates.io JSON response and verifies both `.version.yanked == false` and
+`.version.checksum == expected_sha256` before treating that crate version as already published. If
+the version is yanked or its registry checksum differs from the verified `.crate` digest, the job
+fails rather than continuing. Confirmed index propagation lag or `429` rate limits are retried.
 
-   ```sh
-   git tag -a vX.Y.Z -m "vX.Y.Z"
-   git push origin dev
-   git push origin vX.Y.Z
-   ```
-
-4. `release.yml` runs formatting, clippy, tests, doctests, and `stage-gate gate`, verifies the
-   tag matches every manifest version, exchanges a GitHub OIDC token via
-   `rust-lang/crates-io-auth-action`, publishes `neotales-config`, waits through index lag if
-   needed, and publishes `neotales-config-keepass`.
-
-A manual `workflow_dispatch` run executes checks and `stage-gate preflight` only and publishes
-nothing.
+If `neotales-config` succeeded and `neotales-config-keepass` failed, re-run the same tagged
+workflow after fixing any registry configuration issue. Never delete, move, or reuse a tag after any
+crate version has been published. If source or manifest changes are needed, bump the workspace
+version and cut a new tag.
 
 ## What is not allowed
 
-- `pull_request_target` and `workflow_run` must not be added anywhere.
-- No long-lived `CARGO_REGISTRY_TOKEN` secret in GitHub Actions. The `publish` job requests
-  `id-token: write` and `contents: read` only.
-- No publishing from a branch or a dirty working tree.
-- No republishing a version. If a publish fails after crates.io accepted the upload, bump the
-  patch version and tag again.
+- `pull_request_target` and `workflow_run` must not be used anywhere in `.github/workflows/`.
+- No long-lived `CARGO_REGISTRY_TOKEN` secret in GitHub Actions; only `id-token: write` OIDC.
+- No publishing from a branch or `workflow_dispatch`; only a pushed `v*` tag triggers `publish`.
+- No republishing, retagging, or `--allow-dirty` workarounds.
 
 ## Failure modes
 
-| Symptom | Cause and action |
+| Symptom | Cause |
 | --- | --- |
-| `version` job: tag does not match `vX.Y.Z` | Manifest versions and tag disagree. Delete the tag, fix the manifests, and re-tag. |
-| `publish` job: OIDC exchange fails | The crate does not exist on crates.io yet, or the trusted publisher owner, repo, workflow (`release.yml`), or empty environment does not match. |
-| `publish` job: `neotales-config-keepass` cannot select `neotales-config` | Index lag after the core upload. The job retries automatically; if retries exhaust, re-run the failed job after verifying the core version is indexed. |
-| `publish` job: `already uploaded` | The version was already published, such as the manual `0.0.0-alpha.0` upload. Bump the version. |
-| `publish` job: `cargo publish` rejects token | Trusted Publishing Only mode is on without a matching trusted publisher configured on crates.io. |
+| `version` job fails on tag, version, or prerelease check | Manifest versions differ, tag does not match `vX.Y.Z`, sibling dependency is not `=X.Y.Z`, or a normal dependency is a prerelease. Delete the unpushed/unpublished tag, fix the commit, and re-tag. |
+| `version` job fails on annotated tag or `origin/dev` ancestry check | Tag is lightweight rather than created with `git tag -a`, the tagged commit does not match `HEAD`, or it is not an ancestor of `origin/dev`. Merge/push the release commit to `dev` and recreate an annotated tag before publishing. |
+| `check` job fails on archive content check | `LICENSE.md` or `README.md` is missing from one of the packaged `.crate` tarballs. Ensure both crate directories include `LICENSE.md` and `README.md` and re-verify `cargo package --workspace --locked --list`. |
+| `security` job fails | New advisory, yanked crate in `Cargo.lock`, or `deny.toml` policy violation on the tagged commit. |
+| `publish` job fails on deterministic digest check | `cargo package --workspace --locked --no-verify` produced a `.crate` SHA-256 that differs from `check`. Do not exchange OIDC or upload; inspect toolchain/working-tree differences. |
+| `publish` job: OIDC exchange fails | Trusted publisher mismatch on crates.io (wrong repository, wrong workflow filename `release.yml`, or an environment name set on one side and not the other). |
+| `publish` job: registry checksum or yank verification fails | Existing crate version on crates.io is yanked or its `.version.checksum` does not match the checked `.crate` SHA-256. Investigate the uploaded artifact and cut a new version rather than retagging. |
+| `publish` job: keepass cannot select `neotales-config` | Index propagation lag after `neotales-config` upload. Retries automatically; if exhausted, confirm `neotales-config` is on crates.io and re-run the failed job. |
+| `publish` job: version already uploaded | That version already exists on crates.io. Bump the workspace version and cut a new release. |

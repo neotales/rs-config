@@ -32,6 +32,38 @@ import {
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WRAPPER = path.join(TEST_DIR, "stage-gate");
 
+// Prefer os.tmpdir() when a file write succeeds there (GitHub runners). Local
+// VaelJS sandboxes may deny writes under os.tmpdir(), so fall back to the
+// test directory, which is writable in both environments.
+let cachedScratchBase: string | null = null;
+function scratchBase(): string {
+  if (cachedScratchBase !== null) {
+    return cachedScratchBase;
+  }
+  const fromOs = os.tmpdir();
+  try {
+    const probeDir = fs.mkdtempSync(path.join(fromOs, "stage-gate-test-probe-"));
+    try {
+      fs.writeFileSync(path.join(probeDir, "probe.txt"), "probe");
+      fs.rmSync(probeDir, { recursive: true, force: true });
+      cachedScratchBase = fromOs;
+    } catch {
+      try {
+        fs.rmSync(probeDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup after a refused probe
+      }
+    }
+  } catch {
+    // ignore mkdtemp failure and use TEST_DIR below
+  }
+  if (cachedScratchBase === null) {
+    cachedScratchBase = TEST_DIR;
+    fs.mkdirSync(cachedScratchBase, { recursive: true });
+  }
+  return cachedScratchBase;
+}
+
 function makeTarHeader(name: string, size: number, typeflag: string): Buffer {
   const header = Buffer.alloc(512);
   Buffer.from(name, "utf-8").copy(header, 0);
@@ -119,8 +151,29 @@ test("indexEntry normalizes dependency requirements and targets", () => {
   assert.equal(deps[1]!["default_features"], true);
 });
 
+test("indexEntry preserves an exact sibling version requirement", () => {
+  const entry = indexEntry(
+    "neotales-config-keepass",
+    "0.1.0",
+    {
+      package: { name: "neotales-config-keepass", version: "0.1.0", "rust-version": "1.100" },
+      features: { default: [], reload: ["neotales-config/reload"] },
+      dependencies: {
+        "neotales-config": { version: "=0.1.0", path: "../config", "default-features": false },
+      },
+    },
+    "0".repeat(64),
+  );
+  const deps = entry["deps"] as Array<Record<string, unknown>>;
+  assert.equal(deps.length, 1);
+  // An exact `=X.Y.Z` sibling pin must survive into the staged index entry;
+  // only a bare `X.Y.Z` requirement gains the `^` prefix.
+  assert.equal(deps[0]!["req"], "=0.1.0");
+  assert.equal(deps[0]!["default_features"], false);
+});
+
 test("writeRecord and readCheckedRecord verify and parse the exact same bytes", () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "stage-gate-unit-"));
+  const tmp = fs.mkdtempSync(path.join(scratchBase(), "stage-gate-unit-"));
   try {
     const record: ReleaseRecord = {
       commit: "a".repeat(40),
@@ -161,7 +214,7 @@ test("writeRecord and readCheckedRecord verify and parse the exact same bytes", 
 });
 
 test("extractArchive rejects symlinks and path traversal", () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "stage-gate-tar-"));
+  const tmp = fs.mkdtempSync(path.join(scratchBase(), "stage-gate-tar-"));
   try {
     const symlinkTar = path.join(tmp, "symlink.crate");
     fs.writeFileSync(

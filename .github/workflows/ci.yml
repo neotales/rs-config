@@ -37,33 +37,46 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: ci
 
+      # `cargo fmt` takes `--all`, which is the workspace spelling; it has no
+      # `--workspace` flag.
       - name: Format
         run: cargo fmt --all -- --check
 
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Clippy (no default features)
+        run: cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
 
-      - name: Test
-        run: cargo test --workspace --all-targets --all-features
+      - name: Clippy (all features)
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       # The core has no default feature, and the vault provider's `reload`
-      # feature is opt-in. This leg builds and tests exactly that graph, so a
+      # feature is opt-in. These legs build and test exactly that graph, so a
       # provider cannot quietly become part of the default build.
-      - name: Test without default features
-        run: cargo test --workspace --all-targets --no-default-features
+      - name: Test (no default features)
+        run: cargo test --locked --workspace --all-targets --no-default-features
 
-      - name: Doctests
-        run: cargo test --workspace --doc --all-features
+      - name: Test (all features)
+        run: cargo test --locked --workspace --all-targets --all-features
+
+      # `--all-targets` skips doctests, so they are a step of their own. Every
+      # job that runs tests runs them, because a doctest that no longer compiles
+      # is a broken crate on crates.io.
+      - name: Doctests (no default features)
+        run: cargo test --locked --workspace --doc --no-default-features
+
+      - name: Doctests (all features)
+        run: cargo test --locked --workspace --doc --all-features
 
       - name: Documentation
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --workspace --all-features --no-deps
+        run: cargo doc --locked --workspace --all-features --no-deps
 
   core-graph:
     name: core has no vault dependency
@@ -71,6 +84,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -81,7 +96,7 @@ jobs:
       - name: The default core build has no KeePass code
         run: |
           set -euo pipefail
-          cargo tree -p neotales-config --no-default-features --edges normal | tee graph.txt
+          cargo tree --locked -p neotales-config --no-default-features --edges normal | tee graph.txt
           if grep -qi 'keepass' graph.txt; then
             echo "::error::neotales-config depends on a KeePass crate in its default build"
             exit 1
@@ -93,6 +108,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -125,6 +142,8 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # Installs 1.100.0, the channel in rust-toolchain.toml and the minimum
       # supported version declared in every crate manifest. Do not float to
@@ -141,4 +160,10 @@ jobs:
         run: vjs .github/scripts/check-msrv.vts
 
       - name: Test on the minimum supported Rust version
-        run: cargo test --workspace --all-targets --all-features
+        run: cargo test --locked --workspace --all-targets --all-features
+
+      # The same split as the matrix job: `--all-targets` does not include
+      # doctests, and a doctest that uses a newer API breaks the declared
+      # minimum just as a unit test does.
+      - name: Doctests on the minimum supported Rust version
+        run: cargo test --locked --workspace --doc --all-features
