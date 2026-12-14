@@ -7,14 +7,21 @@
 
 mod support;
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    fs,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use neotales_config::{Builder, Source, SourceError, SourceErrorKind};
 use neotales_config_keepass::{KeePassFile, Mapping};
-use neotales_keepass::{KdbxCredentials, KdbxReadLimits, KdbxUuid};
+use neotales_keepass::{
+    Entry, Field, KdbxCredentials, KdbxFile, KdbxReadLimits, KdbxUuid, KdbxWriteOptions,
+    KeePassDatabase, ProtectedValue,
+};
 use support::{
     BLOCK_A, ENTRY_A, ENTRY_ABSENT, ENTRY_EMPTY, ENTRY_PASSWORD_A, Fixture, MASTER_PASSWORD,
     NOTES_A, PresenceFixture, STANDARD_FIELDS, TITLE_FIELD_A, TOKEN_A, TOKEN_B, URL_A, USERNAME_A,
@@ -106,8 +113,8 @@ fn standard_fields_are_read_from_the_ordered_field_list() {
 fn an_absent_standard_field_is_rejected_not_filled_from_a_codec_property() {
     let fixture = PresenceFixture::new();
 
-    // The absent entry has empty codec properties (`username`, `password`, `url`, `notes`) and
-    // no `<String>` elements for them; `Title` is serialized by `neotales-keepass` into `<String>`.
+    // The absent entry has no `UserName`, `Password`, `URL`, or `Notes` `<String>`
+    // elements; `Title` is a normal field seeded by `Entry::new` and serialized into `<String>`.
     for field in ["UserName", "Password", "URL", "Notes"] {
         invalid(&fixture.provider(ENTRY_ABSENT, field));
     }
@@ -522,4 +529,166 @@ fn debug_and_errors_do_not_print_a_path_a_key_or_a_value() {
     }
     assert!(build_error.is_source_failure());
     assert_eq!(build_error.source_kind(), Some(SourceErrorKind::Invalid));
+}
+
+#[test]
+fn kdbx_read_limits_default_rejects_kdbx3_and_opt_in_flows_through() {
+    assert!(
+        !KdbxReadLimits::default().allow_kdbx3,
+        "the default must reject legacy KDBX 3 vaults"
+    );
+    assert!(KdbxReadLimits::default().with_kdbx3(true).allow_kdbx3);
+
+    let fixture = Fixture::new();
+    let factory =
+        || KdbxCredentials::password(MASTER_PASSWORD).map_err(|_| SourceError::unavailable());
+    let defaulted = KeePassFile::new(
+        fixture.path().to_path_buf(),
+        KdbxReadLimits::default(),
+        || KdbxCredentials::password(MASTER_PASSWORD).map_err(|_| SourceError::unavailable()),
+    )
+    .mapping(Mapping::new(ENTRY_A, "config.token", "app.token"));
+    assert!(!defaulted.limits().allow_kdbx3);
+
+    let opted_in = KeePassFile::new(
+        fixture.path().to_path_buf(),
+        KdbxReadLimits::default().with_kdbx3(true),
+        factory,
+    )
+    .mapping(Mapping::new(ENTRY_A, "config.token", "app.token"));
+    assert!(opted_in.limits().allow_kdbx3);
+    let value = opted_in
+        .load()
+        .expect("the KDBX4 vault still loads with kdbx3 opted in");
+    let root = value.as_map().expect("map");
+    let app = root["app"].as_map().expect("app map");
+    assert_eq!(app["token"], neotales_config::Value::String(TOKEN_A.into()));
+}
+
+#[test]
+fn a_directory_is_rejected_without_calling_the_credential_factory() {
+    let fixture = Fixture::new();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider = {
+        let calls = Arc::clone(&calls);
+        KeePassFile::new(
+            fixture.directory().to_path_buf(),
+            KdbxReadLimits::default(),
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                KdbxCredentials::password(MASTER_PASSWORD).map_err(|_| SourceError::unavailable())
+            },
+        )
+        .mapping(Mapping::new(ENTRY_A, "config.token", "app.token"))
+        .optional(true)
+    };
+
+    assert_eq!(
+        provider
+            .load()
+            .expect_err("a directory is not a vault")
+            .kind(),
+        SourceErrorKind::Unavailable
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "a non-regular file must fail before the credential factory runs"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_unix_socket_is_rejected_without_blocking_or_calling_the_factory() {
+    use std::os::unix::net::UnixListener;
+
+    let directory = tempfile::TempDir::new().expect("temporary directory");
+    let socket_path = directory.path().join("vault.sock");
+    let _listener = UnixListener::bind(&socket_path).expect("bind fixture socket");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider = {
+        let calls = Arc::clone(&calls);
+        KeePassFile::new(socket_path, KdbxReadLimits::default(), move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            KdbxCredentials::password(MASTER_PASSWORD).map_err(|_| SourceError::unavailable())
+        })
+        .mapping(Mapping::new(ENTRY_A, "config.token", "app.token"))
+        .optional(true)
+    };
+
+    assert_eq!(
+        provider.load().expect_err("a socket is not a vault").kind(),
+        SourceErrorKind::Unavailable
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "a socket must be rejected before the credential factory runs"
+    );
+}
+
+fn save_many_entries(path: &Path, entries: usize) {
+    let mut database = KeePassDatabase::default();
+    for index in 0..entries {
+        let mut bytes = [0_u8; 16];
+        bytes[0] = u8::try_from(index + 1).expect("the fixture index fits u8");
+        bytes[15] = 0x5A;
+        let mut entry = Entry::new(format!("many-{index:03}"));
+        entry.id = KdbxUuid::from_bytes(bytes);
+        entry.set_password(ProtectedValue::from_text(format!("many-secret-{index:03}")));
+        entry.set_field(Field::new("probe", format!("many-value-{index:03}")));
+        database.root.add_entry(entry);
+    }
+    let mut credentials = KdbxCredentials::password(MASTER_PASSWORD).expect("fixture credentials");
+    let mut out = Vec::new();
+    KdbxFile::save(
+        &database,
+        &mut out,
+        &mut credentials,
+        KdbxWriteOptions::compatibility().with_aes_kdf_rounds(8),
+        &KdbxReadLimits::default(),
+    )
+    .expect("save many-entry vault");
+    fs::write(path, out).expect("write many-entry vault");
+}
+
+#[test]
+fn explicit_lookup_and_repeated_loads_across_many_entries() {
+    let directory = tempfile::TempDir::new().expect("temporary directory");
+    let vault = directory.path().join("many.kdbx");
+    let entries = 64usize;
+    save_many_entries(&vault, entries);
+
+    let last = entries - 1;
+    let mut last_bytes = [0_u8; 16];
+    last_bytes[0] = u8::try_from(last + 1).expect("the fixture index fits u8");
+    last_bytes[15] = 0x5A;
+    let last_uuid = KdbxUuid::from_bytes(last_bytes);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let provider = {
+        let calls = Arc::clone(&calls);
+        KeePassFile::new(vault, KdbxReadLimits::default(), move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            KdbxCredentials::password(MASTER_PASSWORD).map_err(|_| SourceError::unavailable())
+        })
+        .mapping(Mapping::new(last_uuid, "probe", "deep.probe"))
+        .mapping(Mapping::new(last_uuid, "Password", "deep.secret"))
+    };
+
+    for load in 0..3 {
+        let value = provider.load().expect("repeated loads succeed");
+        let root = value.as_map().expect("map");
+        let deep = root["deep"].as_map().expect("deep map");
+        assert_eq!(
+            deep["probe"],
+            neotales_config::Value::String(format!("many-value-{last:03}")),
+            "load {load} resolves the last of {entries} entries via O(1) lookup"
+        );
+        assert_eq!(
+            deep["secret"],
+            neotales_config::Value::String(format!("many-secret-{last:03}"))
+        );
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "each load asks once");
 }

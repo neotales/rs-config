@@ -1,78 +1,90 @@
-use std::{fmt, fs, path::PathBuf};
+use std::{
+    fmt,
+    fs::{self, File},
+    io::Read as _,
+    path::PathBuf,
+};
 
 use neotales_config::{Builder, SourceError};
-use neotales_keepass::{KdbxCredentials, KdbxKeyFile, KdbxReadLimits};
+use neotales_keepass::{KdbxCredentials, KdbxKeyFile, KdbxReadLimits, SecretBytes, SecretString};
 
 use crate::{CredentialFactory, KeePassFile, Mapping};
 
+/// The default size cap for key-file reads, in bytes (`64` KiB).
+///
+/// This matches the `neotales-keepass` [`KdbxKeyFile`] cap, so a key file larger than this is
+/// rejected by the codec's own resource limit as well as by the bounded read here (which is
+/// what prevents an oversized path from being read unbounded in the first place). Every caller
+/// that needs a different budget passes `with_max_key_file_bytes`.
+pub const DEFAULT_MAX_KEY_FILE_BYTES: usize = 64 * 1024;
+
 /// Options for [`KeePassBuilderExt::with_keepass_options`].
 ///
-/// Use struct literal syntax with `..KeePassOptions::default()` or the chainable helper methods.
-/// When [`Self::mappings`] is empty, the vault is mapped by group and entry title: each entry's
-/// `Password` field maps to `<group>.<title>`. Entry `#<field>` keys are omitted unless
-/// [`Self::include_fields`] is `true` or [`Self::allowed_fields`] is non-empty.
+/// All fields are private: configure the options with the `with_*` builders. When no explicit
+/// mappings are added with [`Self::with_mapping`], the vault is mapped by group and entry title:
+/// each entry's `Password` field maps to `<group>.<title>`. Entry `#<field>` keys are omitted
+/// unless [`Self::with_include_fields`] is `true` or [`Self::with_allowed_field`] adds an
+/// allowlist entry.
+///
+/// Entries without a `Password` field are not an error in tree mode: they contribute no password
+/// key, and only their `#<field>` keys (when enabled) are emitted. Entries without a `Title`
+/// field still reject the source unless they are excluded by an include-path filter.
+///
+/// The master password, when set, is held in a zeroizing [`SecretString`] for the lifetime of
+/// the options value and, once registered, for the lifetime of the built source across every
+/// reload; it is wiped when that value or source is dropped. The built source never retains the
+/// password beyond that: each load derives fresh [`KdbxCredentials`] from the factory and drops
+/// them when the load finishes.
 ///
 /// # Secrets
 ///
 /// [`fmt::Debug`] never prints the password, key-file path, root group, filters, mappings, or
-/// credential factory.
+/// credential factory. Only shape and non-secret configuration are reported.
 #[allow(
     clippy::struct_excessive_bools,
-    reason = "public options struct exposes independent boolean configuration flags"
+    reason = "the options value exposes independent boolean configuration flags"
 )]
 pub struct KeePassOptions {
     /// Registered source name in [`Builder`]. Defaults to `"keepass"`.
-    pub name: String,
-    /// Master password for opening the vault.
-    pub password: Option<String>,
-    /// Key-file path for opening the vault (alone or combined with [`Self::password`]).
-    pub key_file: Option<PathBuf>,
-    /// Custom credential factory. Takes precedence over [`Self::password`] and [`Self::key_file`]
+    name: String,
+    /// Master password for opening the vault, zeroized on drop.
+    password: Option<SecretString>,
+    /// Key-file path for opening the vault (alone or combined with [`Self::with_password`]).
+    key_file: Option<PathBuf>,
+    /// Custom credential factory. Takes precedence over the password and [`Self::with_key_file`]
     /// when present.
-    pub credentials: Option<Box<dyn CredentialFactory>>,
-    /// KDBX read budgets passed unchanged to [`KeePassFile::new`].
-    pub limits: KdbxReadLimits,
+    credentials: Option<Box<dyn CredentialFactory>>,
+    /// KDBX read budgets passed unchanged to [`KeePassFile::new`]. The default rejects legacy
+    /// KDBX 3 vaults; opt in with `.with_kdbx3(true)` on the limits.
+    limits: KdbxReadLimits,
     /// Explicit entry-field mappings. Leave empty to walk the vault tree by group and entry title.
-    pub mappings: Vec<Mapping>,
+    mappings: Vec<Mapping>,
     /// Subgroup path to treat as the configuration root in tree mode.
-    pub root_group: Option<String>,
-    /// Path delimiter for explicit [`Mapping`] paths, [`Self::root_group`], and
-    /// [`Self::include_paths`]. Defaults to `.`.
-    pub delimiter: char,
+    root_group: Option<String>,
+    /// Path delimiter for explicit [`Mapping`] paths, [`Self::with_root_group`], and
+    /// [`Self::with_include_path`]. Defaults to `.`.
+    delimiter: char,
     /// Whether an absent vault file produces an empty source instead of an error.
-    pub optional: bool,
+    optional: bool,
     /// Whether the polling watcher monitors the vault file. Defaults to `true`.
-    pub reload_on_change: bool,
+    reload_on_change: bool,
     /// Whether the vault's recycle bin group is included in tree mode. Defaults to `false`.
-    pub include_recycle_bin: bool,
+    include_recycle_bin: bool,
     /// Whether all entry fields are exposed as `<title>#<field>` keys in tree mode. Defaults to
     /// `false`.
-    pub include_fields: bool,
+    include_fields: bool,
     /// Allowlist of exact entry field keys to expose as `<title>#<field>` in tree mode.
-    pub allowed_fields: Vec<String>,
+    allowed_fields: Vec<String>,
     /// Group or entry path prefixes to include in tree mode. Empty includes everything under the
     /// selected root.
-    pub include_paths: Vec<String>,
+    include_paths: Vec<String>,
+    /// Maximum key-file bytes read for one load. Larger files are rejected, never truncated.
+    max_key_file_bytes: usize,
 }
 
 impl Default for KeePassOptions {
     fn default() -> Self {
-        Self {
-            name: String::from("keepass"),
-            password: None,
-            key_file: None,
-            credentials: None,
-            limits: KdbxReadLimits::default(),
-            mappings: Vec::new(),
-            root_group: None,
-            delimiter: '.',
-            optional: false,
-            reload_on_change: true,
-            include_recycle_bin: false,
-            include_fields: false,
-            allowed_fields: Vec::new(),
-            include_paths: Vec::new(),
-        }
+        Self::new()
     }
 }
 
@@ -99,11 +111,34 @@ impl fmt::Debug for KeePassOptions {
             .field("include_fields", &self.include_fields)
             .field("allowed_fields", &self.allowed_fields.len())
             .field("include_paths", &self.include_paths.len())
+            .field("max_key_file_bytes", &self.max_key_file_bytes)
             .finish_non_exhaustive()
     }
 }
 
 impl KeePassOptions {
+    /// Creates default options.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            name: String::from("keepass"),
+            password: None,
+            key_file: None,
+            credentials: None,
+            limits: KdbxReadLimits::default(),
+            mappings: Vec::new(),
+            root_group: None,
+            delimiter: '.',
+            optional: false,
+            reload_on_change: true,
+            include_recycle_bin: false,
+            include_fields: false,
+            allowed_fields: Vec::new(),
+            include_paths: Vec::new(),
+            max_key_file_bytes: DEFAULT_MAX_KEY_FILE_BYTES,
+        }
+    }
+
     /// Creates options configured with a master password.
     #[must_use]
     pub fn password(password: impl Into<String>) -> Self {
@@ -130,9 +165,13 @@ impl KeePassOptions {
     }
 
     /// Sets the master password.
+    ///
+    /// The password is stored in a zeroizing [`SecretString`] and wiped when the options value,
+    /// or the source built from it, is dropped. It is read for every load (including reloads)
+    /// until then.
     #[must_use]
     pub fn with_password(mut self, password: impl Into<String>) -> Self {
-        self.password = Some(password.into());
+        self.password = Some(SecretString::from_string(password.into()));
         self
     }
 
@@ -178,7 +217,7 @@ impl KeePassOptions {
         self
     }
 
-    /// Sets the path delimiter used for [`Self::mappings`] and [`Self::root_group`].
+    /// Sets the path delimiter used for explicit mappings and the root group.
     #[must_use]
     pub const fn with_delimiter(mut self, delimiter: char) -> Self {
         self.delimiter = delimiter;
@@ -247,6 +286,17 @@ impl KeePassOptions {
         self.include_paths.extend(paths.into_iter().map(Into::into));
         self
     }
+
+    /// Sets the maximum key-file bytes read for one load.
+    ///
+    /// The default is [`DEFAULT_MAX_KEY_FILE_BYTES`]. Only regular files are opened: the path is
+    /// checked before opening and the descriptor is re-checked after opening, the read is
+    /// bounded at this limit, and a larger file is [`SourceError::invalid`], never truncated.
+    #[must_use]
+    pub const fn with_max_key_file_bytes(mut self, max_key_file_bytes: usize) -> Self {
+        self.max_key_file_bytes = max_key_file_bytes;
+        self
+    }
 }
 
 /// Extends [`Builder`] with ergonomic KeePass KDBX registration methods.
@@ -284,6 +334,7 @@ impl KeePassBuilderExt for Builder {
             include_fields,
             allowed_fields,
             include_paths,
+            max_key_file_bytes,
         } = options;
 
         let mut source = if let Some(factory) = credentials {
@@ -293,8 +344,9 @@ impl KeePassBuilderExt for Builder {
                 path,
                 limits,
                 OptionsCredentials {
-                    password: password.map(String::into_bytes),
+                    password,
                     key_file,
+                    max_key_file_bytes,
                 },
             )
         }
@@ -329,23 +381,61 @@ impl CredentialFactory for BoxedFactory {
 }
 
 struct OptionsCredentials {
-    password: Option<Vec<u8>>,
+    password: Option<SecretString>,
     key_file: Option<PathBuf>,
+    max_key_file_bytes: usize,
 }
 
 impl CredentialFactory for OptionsCredentials {
     fn credentials(&self) -> Result<KdbxCredentials, SourceError> {
         match (&self.password, &self.key_file) {
             (password, Some(key_file_path)) => {
-                let bytes = fs::read(key_file_path).map_err(|_| SourceError::unavailable())?;
-                let parsed = KdbxKeyFile::parse(&bytes).map_err(|_| SourceError::invalid())?;
-                KdbxCredentials::from_parts(password.as_deref(), vec![Box::new(parsed)])
-                    .map_err(|_| SourceError::invalid())
+                let bytes = read_key_file_bytes(key_file_path, self.max_key_file_bytes)?;
+                let parsed =
+                    KdbxKeyFile::parse(bytes.as_slice()).map_err(|_| SourceError::invalid())?;
+                KdbxCredentials::from_parts(
+                    password.as_ref().map(SecretString::as_bytes),
+                    vec![Box::new(parsed)],
+                )
+                .map_err(|_| SourceError::invalid())
             }
             (Some(password), None) => {
-                KdbxCredentials::password(password).map_err(|_| SourceError::invalid())
+                KdbxCredentials::password(password.as_bytes()).map_err(|_| SourceError::invalid())
             }
             (None, None) => Err(SourceError::invalid()),
         }
     }
+}
+
+/// Reads a key file as bytes, bounded at `max_key_file_bytes`.
+///
+/// Only regular files are opened: the path is checked with `metadata` before opening and the
+/// opened descriptor is re-checked after opening, so a directory, FIFO, device, or socket fails
+/// with [`SourceError::unavailable`] without blocking. The read is bounded at the limit plus
+/// one byte; a file larger than the limit is [`SourceError::invalid`], never truncated. The raw
+/// key-file bytes are held in a [`SecretBytes`] buffer and wiped when it is dropped.
+fn read_key_file_bytes(
+    path: &PathBuf,
+    max_key_file_bytes: usize,
+) -> Result<SecretBytes, SourceError> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        _ => return Err(SourceError::unavailable()),
+    }
+    let file = File::open(path).map_err(|_| SourceError::unavailable())?;
+    match file.metadata() {
+        Ok(meta) if meta.file_type().is_file() => {}
+        _ => return Err(SourceError::unavailable()),
+    }
+    let mut bytes = Vec::new();
+    let limit = max_key_file_bytes.saturating_add(1);
+    if file
+        .take(limit as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|_| SourceError::unavailable())?
+        > max_key_file_bytes
+    {
+        return Err(SourceError::invalid());
+    }
+    Ok(SecretBytes::from_vec(bytes))
 }

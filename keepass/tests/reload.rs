@@ -253,7 +253,7 @@ fn the_explicit_watcher_sees_a_replacement_and_survives_a_failed_one() {
         .build_reloadable()
         .expect("the initial load succeeds");
 
-    let subscription = reload.subscribe();
+    let mut subscription = reload.subscribe();
     let watcher = reload
         .start_watching(Duration::from_millis(25))
         .expect("a watcher starts");

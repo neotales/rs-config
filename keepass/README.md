@@ -54,17 +54,14 @@ use neotales_config_keepass::{KeePassBuilderExt, KeePassOptions};
 let config = Builder::new()
     .with_keepass_options(
         "secrets/local.kdbx",
-        KeePassOptions {
-            name: "vault".into(),
-            password: Some("from-the-caller".into()),
-            key_file: Some("secrets/local.key".into()),
-            root_group: Some("prod".into()),
-            include_paths: vec!["database".into(), "shared.api_key".into()],
-            allowed_fields: vec!["UserName".into()],
-            optional: true,
-            reload_on_change: false,
-            ..KeePassOptions::default()
-        },
+        KeePassOptions::password("from-the-caller")
+            .with_name("vault")
+            .with_key_file("secrets/local.key")
+            .with_root_group("prod")
+            .with_include_paths(["database", "shared.api_key"])
+            .with_allowed_field("UserName")
+            .with_optional(true)
+            .with_reload_on_change(false),
     )
     .build()
     .expect("configuration builds");
@@ -114,7 +111,7 @@ let reload = Builder::new()
     .build_reloadable()
     .expect("initial load succeeds");
 
-let subscription = reload.subscribe();
+let mut subscription = reload.subscribe();
 let watcher = reload
     .start_watching(Duration::from_secs(1))
     .expect("vault path is watchable");

@@ -4,6 +4,7 @@ use std::{
     fs::File,
     io,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use neotales_config::{Source, SourceError, Value};
@@ -20,6 +21,27 @@ use crate::Mapping;
 /// delimiter the builder would reject later. Extending the set is a deliberate change in the core
 /// crate, not a per-caller option.
 const SUPPORTED_DELIMITERS: [char; 5] = ['.', ':', '/', ',', '|'];
+
+/// Mirrors the core crate's `source/file.rs` not-found test: on Windows a missing
+/// ancestor that is not a directory also yields `NotFound`, which is not a true absence.
+fn is_true_not_found(path: &Path, error: &io::Error) -> bool {
+    if error.kind() != io::ErrorKind::NotFound {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        for ancestor in path.ancestors().skip(1) {
+            if let Ok(meta) = std::fs::symlink_metadata(ancestor)
+                && !meta.is_dir()
+            {
+                return false;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    true
+}
 
 /// A caller-supplied source of KeePass credentials.
 ///
@@ -127,22 +149,40 @@ struct TreeConfig {
 /// [`KeePassFile::tree`], and register it with [`neotales_config::Builder::source`]. The
 /// structure is:
 ///
-/// - the KDBX path is read once per [`Source::load`], always read-only, and the open file is
-///   passed to the codec as a stream so the provider never buffers the whole vault;
+/// - the KDBX path is read once per [`Source::load`], always read-only. Only regular files are
+///   opened: the path is checked with `metadata` before opening and the opened descriptor is
+///   re-checked after opening, so a directory, FIFO, device, or socket fails with
+///   [`SourceError::unavailable`] without blocking or asking for credentials. The open file is
+///   handed to the codec, which reads it within the supplied [`KdbxReadLimits`] budgets (see
+///   `max_input_bytes`); the provider itself buffers nothing beyond what the codec holds during
+///   one load;
 /// - the credential factory is called at most once per load, after validation and a successful
-///   file open;
-/// - the read limits are the ones supplied at construction;
+///   file open, and the credentials it returns are dropped when that load finishes. A factory
+///   that retains secret material (such as the options factory in `crate::ext`) therefore holds
+///   it for the lifetime of the source, across every reload, until the source itself is dropped.
+///   The provider never retains credentials between loads;
+/// - the read limits are the ones supplied at construction. [`KdbxReadLimits::default`] rejects
+///   legacy KDBX 3 vaults (`allow_kdbx3 == false`); opt in with `.with_kdbx3(true)`;
 /// - every mapped field becomes a [`Value::String`] at the configured path.
+///
+/// In tree mode an entry without a `Password` field is not an error: it contributes no password
+/// key, and only its `#<field>` keys (when enabled) are emitted. An entry without a `Title` field
+/// still rejects the source (unless it is excluded by [`Self::include_path`]), because the title
+/// is the map key. Entries and fields are included only after the tree-mode hardening rejects
+/// any included group name, entry title, or emitted field key that contains the configured
+/// delimiter, and any included entry title or emitted field key that contains `#` when `#<field>`
+/// emission is enabled. Excluded branches are never hardened, so a filtered load does not reject
+/// names it never emits.
 ///
 /// By default the vault is required and its path is watched. [`Self::optional`] and
 /// [`Self::reload_on_change`] change those two defaults independently. An optional vault that is
 /// absent is an empty map, and the credential factory is not called because no file was opened. A
 /// source with change watching off removes only its own contribution to the watched path list; a
 /// poll loads every source when any watched path changes, and the path stays watched if another
-/// source reports it. A path that is a directory, a permission failure, a corrupt or truncated
-/// document, wrong credentials, an exceeded limit, and a mapping that does not resolve all still
-/// reject the source. The open result itself decides absence: there is no separate existence
-/// check. An absent optional vault is not the same observation as an unreadable one, so a poll
+/// source reports it. A path that is a directory, FIFO, device, or socket, a permission failure, a
+/// corrupt or truncated document, wrong credentials, an exceeded limit, and a mapping that does
+/// not resolve all still reject the source. An absent optional vault is not the same observation
+/// as an unreadable one, so a poll
 /// attempts a load when the path exists but cannot be read and reports the failure rather than
 /// assuming the vault is unchanged.
 ///
@@ -209,6 +249,9 @@ pub struct KeePassFile {
     delimiter: char,
     optional: bool,
     reload_on_change: bool,
+    /// Validated, split explicit mapping paths, computed once and reused across reloads.
+    /// Invalidated whenever `delimiter`, `mapping`, or `mappings` changes the inputs.
+    validated_paths: OnceLock<Result<Vec<Vec<String>>, ()>>,
 }
 
 #[allow(
@@ -251,8 +294,10 @@ impl KeePassFile {
     ///
     /// Use [`KdbxReadLimits`] to set the input, header, KDF, block, decompression, XML, and binary
     /// budgets. The value is used unchanged for every load; the provider adds no bound of its own.
-    /// At load the file is opened and handed to the codec as a stream, so the provider never holds
-    /// a whole-vault buffer.
+    /// [`KdbxReadLimits::default`] sets `allow_kdbx3` to `false`, so legacy KDBX 3 vaults are
+    /// rejected unless the caller passes `.with_kdbx3(true)`. At load the file is opened
+    /// read-only, after regular-file checks, and handed to the codec, which reads it within
+    /// those budgets.
     #[must_use]
     pub fn new(
         path: impl Into<PathBuf>,
@@ -268,6 +313,7 @@ impl KeePassFile {
             delimiter: '.',
             optional: false,
             reload_on_change: true,
+            validated_paths: OnceLock::new(),
         }
     }
 
@@ -422,13 +468,12 @@ impl KeePassFile {
     ///
     /// The default is `false`, so an absent vault fails the load with
     /// [`SourceError::unavailable`] exactly as before. With `true`, only an actual
-    /// [`std::io::ErrorKind::NotFound`] from opening the path becomes an empty map. The credential
+    /// [`std::io::ErrorKind::NotFound`] from the path becomes an empty map. The credential
     /// factory is not called for an absent optional vault, because no file was opened: the
-    /// documented order is validation, a successful open, then one credential call. A path that is
-    /// a directory, a permission failure, a corrupt or truncated document, wrong credentials, an
-    /// exceeded limit, and a mapping that does not resolve all still reject the source. The open
-    /// result itself decides: there is no separate existence check for a vault to appear or vanish
-    /// between.
+    /// documented order is validation, regular-file checks plus a successful open, then one
+    /// credential call. A path that is a directory, FIFO, device, or socket, a permission failure,
+    /// a corrupt or truncated document, wrong credentials, an exceeded limit, and a mapping that
+    /// does not resolve all still reject the source.
     ///
     /// An optional vault that is absent may appear later, and a watched optional vault that
     /// disappears is a change the next refresh observes: the values it contributed are dropped and
@@ -470,8 +515,9 @@ impl KeePassFile {
     ///
     /// The delimiter never changes a field key: keys are matched literally and are never split.
     #[must_use]
-    pub const fn delimiter(mut self, delimiter: char) -> Self {
+    pub fn delimiter(mut self, delimiter: char) -> Self {
         self.delimiter = delimiter;
+        self.validated_paths = OnceLock::new();
         self
     }
 
@@ -484,6 +530,7 @@ impl KeePassFile {
     #[must_use]
     pub fn mapping(mut self, mapping: Mapping) -> Self {
         self.mappings.push(mapping);
+        self.validated_paths = OnceLock::new();
         self
     }
 
@@ -494,6 +541,7 @@ impl KeePassFile {
     #[must_use]
     pub fn mappings(mut self, mappings: impl IntoIterator<Item = Mapping>) -> Self {
         self.mappings.extend(mappings);
+        self.validated_paths = OnceLock::new();
         self
     }
 
@@ -513,10 +561,22 @@ impl KeePassFile {
         self.limits
     }
 
+    /// Returns the validated, split explicit mapping paths, computing them once per configuration
+    /// and reusing them across reloads.
+    ///
+    /// Nothing here reads the vault or the credentials.
+    fn validated_paths(&self) -> Result<&[Vec<String>], SourceError> {
+        self.validated_paths
+            .get_or_init(|| self.compute_validated_paths().map_err(|_| ()))
+            .as_ref()
+            .map(Vec::as_slice)
+            .map_err(|()| SourceError::invalid())
+    }
+
     /// Validates the delimiter and the mappings, and returns one component list per mapping.
     ///
     /// Nothing here reads the vault or the credentials.
-    fn validated_paths(&self) -> Result<Vec<Vec<String>>, SourceError> {
+    fn compute_validated_paths(&self) -> Result<Vec<Vec<String>>, SourceError> {
         if !SUPPORTED_DELIMITERS.contains(&self.delimiter) {
             return Err(SourceError::invalid());
         }
@@ -580,13 +640,14 @@ impl KeePassFile {
             return Ok(BTreeMap::new());
         };
 
+        let index = database.uuid_index();
         let mut root = BTreeMap::new();
         for (mapping, components) in self.mappings.iter().zip(paths) {
-            let entry = database
+            let entry = index
                 .find_entry(mapping.entry())
                 .ok_or_else(SourceError::invalid)?;
             let text = field_text(entry, mapping.field())?;
-            insert(&mut root, &components, Value::String(text))?;
+            insert(&mut root, components, Value::String(text))?;
         }
         Ok(root)
     }
@@ -639,6 +700,7 @@ impl KeePassFile {
             recycle_bin_id,
             &field_policy,
             &filters,
+            self.delimiter,
             &mut current_path,
             &mut root,
         )?;
@@ -646,13 +708,29 @@ impl KeePassFile {
     }
 
     fn open_and_load(&self) -> Result<Option<neotales_keepass::KeePassDatabase>, SourceError> {
+        // Regular-file checks mirror `config/src/source/file.rs`: a pre-open `metadata` check so a
+        // directory, FIFO, device, or socket never reaches `File::open` (and never blocks it), an
+        // open that preserves the `optional` not-found rule, and a post-open descriptor check
+        // that defeats a swap between the pre-open check and the open. The credential factory is
+        // not called until the descriptor is proven to be a regular file.
+        match std::fs::metadata(&self.path) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            Err(error) if self.optional && is_true_not_found(&self.path, &error) => {
+                return Ok(None);
+            }
+            _ => return Err(SourceError::unavailable()),
+        }
         let file = match File::open(&self.path) {
             Ok(file) => file,
-            Err(error) if self.optional && error.kind() == io::ErrorKind::NotFound => {
+            Err(error) if self.optional && is_true_not_found(&self.path, &error) => {
                 return Ok(None);
             }
             Err(_) => return Err(SourceError::unavailable()),
         };
+        match file.metadata() {
+            Ok(meta) if meta.file_type().is_file() => {}
+            _ => return Err(SourceError::unavailable()),
+        }
         let mut credentials = self.credentials.credentials()?;
         let database = KdbxFile::load(file, &mut credentials, &self.limits)
             .map_err(|error| map_failure(error.kind))?;
@@ -732,9 +810,11 @@ fn walk_group(
     recycle_bin_id: Option<KdbxUuid>,
     field_policy: &FieldPolicy<'_>,
     filters: &[Vec<&str>],
+    delimiter: char,
     current_path: &mut Vec<String>,
     target: &mut BTreeMap<String, Value>,
 ) -> Result<(), SourceError> {
+    let hash_emission = field_policy.include_all || !field_policy.allowed.is_empty();
     let mut seen_titles = BTreeSet::new();
 
     for entry in &group.entries {
@@ -745,11 +825,18 @@ fn walk_group(
             Ok(_) => return Err(SourceError::invalid()),
         };
 
-        current_path.push(title);
+        current_path.push(title.clone());
         let included = entry_included(current_path, filters);
-        let title = current_path.pop().expect("title was just pushed");
+        current_path.pop();
         if !included {
             continue;
+        }
+
+        if title.contains(delimiter) {
+            return Err(SourceError::invalid());
+        }
+        if hash_emission && title.contains('#') {
+            return Err(SourceError::invalid());
         }
 
         if !seen_titles.insert(title.clone()) {
@@ -764,15 +851,21 @@ fn walk_group(
             target.insert(title.clone(), Value::String(text));
         }
 
-        for field in &entry.fields {
-            if field.key.is_empty() {
+        for field in entry.fields() {
+            if field.key().is_empty() {
                 return Err(SourceError::invalid());
             }
-            if !field_policy.allows(&field.key) {
+            if !field_policy.allows(field.key()) {
                 continue;
             }
+            if field.key().contains(delimiter) {
+                return Err(SourceError::invalid());
+            }
+            if hash_emission && field.key().contains('#') {
+                return Err(SourceError::invalid());
+            }
             let text = reveal(&field.value)?;
-            let key = format!("{title}#{}", field.key);
+            let key = format!("{title}#{}", field.key());
             if target.contains_key(&key) {
                 return Err(SourceError::invalid());
             }
@@ -796,6 +889,9 @@ fn walk_group(
             current_path.pop();
             continue;
         }
+        if child.name.contains(delimiter) {
+            return Err(SourceError::invalid());
+        }
 
         if target.contains_key(&child.name) || seen_titles.contains(&child.name) {
             current_path.pop();
@@ -808,6 +904,7 @@ fn walk_group(
             recycle_bin_id,
             field_policy,
             filters,
+            delimiter,
             current_path,
             &mut child_map,
         )?;
@@ -903,31 +1000,46 @@ mod tests {
     use super::field_text;
 
     fn field(key: &str, value: &str, protected: bool) -> Field {
-        Field {
-            key: key.into(),
-            value: ProtectedValue::from_text(value),
-            protected,
-            protect_in_memory: protected,
+        if protected {
+            Field::from_protected(key, ProtectedValue::from_text(value))
+        } else {
+            Field::new(key, value)
         }
     }
 
     #[test]
     fn a_codec_property_does_not_answer_for_an_absent_field() {
+        // `Entry::new` seeds one `Title` field; remove it to model an entry whose
+        // ordered field list holds no conventional fields at all. A fallback to a
+        // codec property would answer for these names, which is exactly what this
+        // provider must not do: presence comes only from the field list.
         let mut entry = Entry::new("fixture title");
-        entry.username = "fixture user".into();
-        entry.password = ProtectedValue::from_text("fixture password");
-        entry.url = "fixture url".into();
-        entry.notes = "fixture notes".into();
+        entry.remove_field("Title");
+        assert!(entry.fields().is_empty());
 
-        // The codec properties are populated, but a property is not field presence: `Entry::title`
-        // is a separate `<Name>` value. A fallback would return `"fixture title"` for an absent
-        // Title, which is exactly what this provider must not do.
         for name in ["Title", "UserName", "Password", "URL", "Notes"] {
             assert!(
                 field_text(&entry, name).is_err(),
                 "an absent field must not be filled from a property: {name}"
             );
         }
+    }
+
+    #[test]
+    fn a_memory_protected_title_answers_via_field_text_but_not_via_title() {
+        // `Entry::title()` returns `None` for a memory-protected `Title`, which is
+        // why the provider reads the ordered field list instead. `field_text`
+        // reveals the protected bytes and must still answer.
+        let mut entry = Entry::new("placeholder");
+        let protected =
+            ProtectedValue::from_text_protected("memory-protected-title").expect("encrypt title");
+        entry.set_field(Field::from_protected("Title", protected));
+
+        assert_eq!(entry.title(), None);
+        assert_eq!(
+            field_text(&entry, "Title").expect("the protected title reveals"),
+            "memory-protected-title"
+        );
     }
 
     #[test]

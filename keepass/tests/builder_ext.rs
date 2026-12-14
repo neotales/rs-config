@@ -16,11 +16,10 @@ use support::{ENTRY_A, Fixture, MASTER_PASSWORD, TOKEN_A, WRONG_PASSWORD};
 use tempfile::TempDir;
 
 fn text_field(key: &str, value: &str, protected: bool) -> Field {
-    Field {
-        key: key.into(),
-        value: ProtectedValue::from_text(value),
-        protected,
-        protect_in_memory: protected,
+    if protected {
+        Field::from_protected(key, ProtectedValue::from_text(value))
+    } else {
+        Field::new(key, value)
     }
 }
 
@@ -28,7 +27,7 @@ fn entry_with_title(title: &str, password: Option<&str>) -> Entry {
     let mut entry = Entry::new(title);
     entry.set_field(text_field("Title", title, false));
     if let Some(pw) = password {
-        entry.password = ProtectedValue::from_text(pw);
+        entry.set_password(ProtectedValue::from_text(pw));
         entry.set_field(text_field("Password", pw, true));
     }
     entry
@@ -40,10 +39,7 @@ fn save_vault(path: &Path, database: &KeePassDatabase, mut credentials: KdbxCred
         database,
         &mut bytes,
         &mut credentials,
-        KdbxWriteOptions {
-            aes_kdf_rounds: 8,
-            ..KdbxWriteOptions::default()
-        },
+        KdbxWriteOptions::compatibility().with_aes_kdf_rounds(8),
         &KdbxReadLimits::default(),
     )
     .expect("save fixture vault");
@@ -140,11 +136,7 @@ fn with_keepass_options_can_enable_all_fields_or_allowlist_fields() {
     let all_fields = Builder::new()
         .with_keepass_options(
             &vault,
-            KeePassOptions {
-                password: Some(MASTER_PASSWORD.into()),
-                include_fields: true,
-                ..KeePassOptions::default()
-            },
+            KeePassOptions::password(MASTER_PASSWORD).with_include_fields(true),
         )
         .build()
         .expect("all fields load");
@@ -261,12 +253,9 @@ fn with_keepass_options_filters_by_prefix_and_exact_paths() {
     let exact_entry = Builder::new()
         .with_keepass_options(
             &vault,
-            KeePassOptions {
-                password: Some(MASTER_PASSWORD.into()),
-                include_paths: vec!["group.child-group.title".into()],
-                allowed_fields: vec!["UserName".into()],
-                ..KeePassOptions::default()
-            },
+            KeePassOptions::password(MASTER_PASSWORD)
+                .with_include_path("group.child-group.title")
+                .with_allowed_field("UserName"),
         )
         .build()
         .expect("exact entry filter loads");
@@ -313,7 +302,7 @@ fn with_keepass_options_filters_by_prefix_and_exact_paths() {
 }
 
 #[test]
-fn with_keepass_options_supports_struct_literal_and_optional_and_root_group() {
+fn with_keepass_options_supports_builders_optional_and_root_group() {
     let dir = TempDir::new().expect("tempdir");
     let vault = dir.path().join("tree.kdbx");
     let (db, _) = tree_database();
@@ -326,14 +315,11 @@ fn with_keepass_options_supports_struct_literal_and_optional_and_root_group() {
     let scoped = Builder::new()
         .with_keepass_options(
             &vault,
-            KeePassOptions {
-                name: "secrets".into(),
-                password: Some(MASTER_PASSWORD.into()),
-                root_group: Some("group.child-group".into()),
-                include_recycle_bin: false,
-                include_fields: true,
-                ..KeePassOptions::default()
-            },
+            KeePassOptions::password(MASTER_PASSWORD)
+                .with_name("secrets")
+                .with_root_group("group.child-group")
+                .with_include_recycle_bin(false)
+                .with_include_fields(true),
         )
         .build()
         .expect("scoped tree loads");
@@ -347,12 +333,9 @@ fn with_keepass_options_supports_struct_literal_and_optional_and_root_group() {
     let optional = Builder::new()
         .with_keepass_options(
             &missing_path,
-            KeePassOptions {
-                password: Some(MASTER_PASSWORD.into()),
-                optional: true,
-                reload_on_change: false,
-                ..KeePassOptions::default()
-            },
+            KeePassOptions::password(MASTER_PASSWORD)
+                .with_optional(true)
+                .with_reload_on_change(false),
         )
         .build()
         .expect("missing optional vault is empty");
@@ -625,7 +608,7 @@ fn with_keepass_works_with_reloadable_watcher() {
         "nested-secret"
     );
 
-    let sub = reload.subscribe();
+    let mut sub = reload.subscribe();
     let watcher = reload
         .start_watching(Duration::from_millis(25))
         .expect("vault path is watchable");
@@ -651,4 +634,255 @@ fn with_keepass_works_with_reloadable_watcher() {
         "rotated-secret"
     );
     watcher.stop();
+}
+
+fn build_tree_error(vault: &Path, options: KeePassOptions) -> neotales_config::Error {
+    Builder::new()
+        .with_keepass_options(vault, options)
+        .build()
+        .expect_err("tree hardening rejects the vault")
+}
+
+#[test]
+fn tree_mode_rejects_delimiter_and_hash_in_key_space() {
+    let dir = TempDir::new().expect("tempdir");
+
+    // A group name containing the delimiter rejects the load.
+    let mut bad_group = KeePassDatabase::default();
+    let mut group = Group::new("bad.name");
+    group.add_entry(entry_with_title("ok", Some("secret")));
+    bad_group.root.add_group(group);
+    let bad_group_path = dir.path().join("bad-group.kdbx");
+    save_vault(
+        &bad_group_path,
+        &bad_group,
+        KdbxCredentials::password(MASTER_PASSWORD).unwrap(),
+    );
+    let error = build_tree_error(&bad_group_path, KeePassOptions::password(MASTER_PASSWORD));
+    assert_eq!(error.source_kind(), Some(SourceErrorKind::Invalid));
+
+    // ... but the same group is harmless when an include-path filter excludes it.
+    let filtered = Builder::new()
+        .with_keepass_options(
+            &bad_group_path,
+            KeePassOptions::password(MASTER_PASSWORD).with_include_path("nonexistent.branch"),
+        )
+        .build()
+        .expect("an excluded branch must not reject the load");
+    assert!(filtered.value().unwrap().as_map().unwrap().is_empty());
+
+    // An entry title containing the delimiter rejects the load.
+    let mut bad_title = KeePassDatabase::default();
+    bad_title
+        .root
+        .add_entry(entry_with_title("bad.title", Some("secret")));
+    let bad_title_path = dir.path().join("bad-title.kdbx");
+    save_vault(
+        &bad_title_path,
+        &bad_title,
+        KdbxCredentials::password(MASTER_PASSWORD).unwrap(),
+    );
+    let error = build_tree_error(&bad_title_path, KeePassOptions::password(MASTER_PASSWORD));
+    assert_eq!(error.source_kind(), Some(SourceErrorKind::Invalid));
+
+    // An entry title containing `#` rejects when `#<field>` emission is enabled ...
+    let mut hash_title = KeePassDatabase::default();
+    let mut hash_entry = entry_with_title("hash#title", Some("secret"));
+    hash_entry.set_field(text_field("UserName", "svc-user", false));
+    hash_title.root.add_entry(hash_entry);
+    let hash_path = dir.path().join("hash-title.kdbx");
+    save_vault(
+        &hash_path,
+        &hash_title,
+        KdbxCredentials::password(MASTER_PASSWORD).unwrap(),
+    );
+    let error = build_tree_error(
+        &hash_path,
+        KeePassOptions::password(MASTER_PASSWORD).with_include_fields(true),
+    );
+    assert_eq!(error.source_kind(), Some(SourceErrorKind::Invalid));
+
+    // ... and is permitted when `#<field>` emission is off.
+    let permitted = Builder::new()
+        .with_keepass_options(&hash_path, KeePassOptions::password(MASTER_PASSWORD))
+        .build()
+        .expect("# in a title is fine without field emission");
+    assert_eq!(permitted.get::<String>("hash#title").unwrap(), "secret");
+
+    // An emitted field key containing the delimiter rejects; the same key unemitted is fine.
+    let mut field_db = KeePassDatabase::default();
+    let mut field_entry = entry_with_title("ok", Some("secret"));
+    field_entry.set_field(text_field("bad.key", "value", false));
+    field_db.root.add_entry(field_entry);
+    let field_path = dir.path().join("bad-field.kdbx");
+    save_vault(
+        &field_path,
+        &field_db,
+        KdbxCredentials::password(MASTER_PASSWORD).unwrap(),
+    );
+    let error = build_tree_error(
+        &field_path,
+        KeePassOptions::password(MASTER_PASSWORD).with_include_fields(true),
+    );
+    assert_eq!(error.source_kind(), Some(SourceErrorKind::Invalid));
+
+    let unemitted = Builder::new()
+        .with_keepass_options(&field_path, KeePassOptions::password(MASTER_PASSWORD))
+        .build()
+        .expect("an unemitted field key must not reject the load");
+    assert_eq!(unemitted.get::<String>("ok").unwrap(), "secret");
+
+    // An emitted field key containing `#` rejects when `#<field>` emission is enabled.
+    let mut hash_field_db = KeePassDatabase::default();
+    let mut hash_field = entry_with_title("ok", Some("secret"));
+    hash_field.set_field(text_field("bad#key", "value", false));
+    hash_field_db.root.add_entry(hash_field);
+    let hash_field_path = dir.path().join("hash-field.kdbx");
+    save_vault(
+        &hash_field_path,
+        &hash_field_db,
+        KdbxCredentials::password(MASTER_PASSWORD).unwrap(),
+    );
+    let error = build_tree_error(
+        &hash_field_path,
+        KeePassOptions::password(MASTER_PASSWORD).with_include_fields(true),
+    );
+    assert_eq!(error.source_kind(), Some(SourceErrorKind::Invalid));
+}
+
+#[test]
+fn tree_mode_maps_an_entry_without_a_password_key() {
+    let dir = TempDir::new().expect("tempdir");
+    let vault = dir.path().join("no-password.kdbx");
+    let (db, _) = tree_database();
+    save_vault(
+        &vault,
+        &db,
+        KdbxCredentials::password(MASTER_PASSWORD).unwrap(),
+    );
+
+    // `metadata_only` has no `Password` field: it contributes no password key,
+    // but its `#<field>` keys are emitted when field emission is enabled.
+    let config = Builder::new()
+        .with_keepass_options(
+            &vault,
+            KeePassOptions::password(MASTER_PASSWORD).with_include_fields(true),
+        )
+        .build()
+        .expect("a password-less entry is not an error");
+    assert!(!config.has("group.child-group.metadata_only").unwrap());
+    assert_eq!(
+        config
+            .get::<String>("group.child-group.metadata_only#endpoint")
+            .unwrap(),
+        "https://db.internal"
+    );
+}
+
+#[test]
+fn a_memory_protected_title_entry_maps_in_tree_mode() {
+    let dir = TempDir::new().expect("tempdir");
+    let vault = dir.path().join("protected-title.kdbx");
+
+    let mut db = KeePassDatabase::default();
+    let mut entry = entry_with_title("protected-entry", Some("protected-secret"));
+    // Store the `Title` value with in-memory protection before saving; the
+    // provider reads the ordered field list (never `Entry::title`, which is
+    // `None` for memory-protected titles), so the tree maps regardless.
+    let protected =
+        ProtectedValue::from_text_protected("protected-entry").expect("encrypt title fixture");
+    entry.set_field(Field::from_protected("Title", protected));
+    db.root.add_entry(entry);
+    save_vault(
+        &vault,
+        &db,
+        KdbxCredentials::password(MASTER_PASSWORD).unwrap(),
+    );
+
+    let config = Builder::new()
+        .with_keepass(&vault, MASTER_PASSWORD)
+        .build()
+        .expect("a protected title maps in tree mode");
+    assert_eq!(
+        config.get::<String>("protected-entry").unwrap(),
+        "protected-secret"
+    );
+}
+
+#[test]
+fn oversized_and_non_regular_key_files_fail_closed() {
+    let dir = TempDir::new().expect("tempdir");
+    let vault = dir.path().join("oversized-key.kdbx");
+    let (db, _) = tree_database();
+    save_vault(
+        &vault,
+        &db,
+        KdbxCredentials::password(MASTER_PASSWORD).unwrap(),
+    );
+
+    let big_key = dir.path().join("big.key");
+    fs::write(&big_key, [0x42_u8; 1024]).expect("write oversized key file");
+    let error = Builder::new()
+        .with_keepass_options(
+            &vault,
+            KeePassOptions::password(MASTER_PASSWORD)
+                .with_key_file(&big_key)
+                .with_max_key_file_bytes(16),
+        )
+        .build()
+        .expect_err("an oversized key file is rejected");
+    assert_eq!(error.source_kind(), Some(SourceErrorKind::Invalid));
+
+    // A directory as the key file is unavailable, never read or blocked on.
+    let error = Builder::new()
+        .with_keepass_options(
+            &vault,
+            KeePassOptions::password(MASTER_PASSWORD).with_key_file(dir.path()),
+        )
+        .build()
+        .expect_err("a directory key file is unavailable");
+    assert_eq!(error.source_kind(), Some(SourceErrorKind::Unavailable));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_unix_socket_key_file_is_rejected_without_blocking() {
+    use std::os::unix::net::UnixListener;
+
+    let dir = TempDir::new().expect("tempdir");
+    let vault = dir.path().join("socket-key.kdbx");
+    let (db, _) = tree_database();
+    save_vault(
+        &vault,
+        &db,
+        KdbxCredentials::password(MASTER_PASSWORD).unwrap(),
+    );
+
+    let socket_path = dir.path().join("key.sock");
+    let _listener = UnixListener::bind(&socket_path).expect("bind fixture socket");
+    let error = Builder::new()
+        .with_keepass_options(
+            &vault,
+            KeePassOptions::password(MASTER_PASSWORD).with_key_file(&socket_path),
+        )
+        .build()
+        .expect_err("a socket key file is unavailable");
+    assert_eq!(error.source_kind(), Some(SourceErrorKind::Unavailable));
+}
+
+#[test]
+fn kdbx3_opt_in_flows_through_keepass_options() {
+    let options = KeePassOptions::password(MASTER_PASSWORD)
+        .with_limits(KdbxReadLimits::default().with_kdbx3(true));
+    let debug = format!("{options:?}");
+    assert!(
+        debug.contains("allow_kdbx3: true"),
+        "with_limits must carry the kdbx3 opt-in: {debug}"
+    );
+
+    let defaulted = KeePassOptions::password(MASTER_PASSWORD);
+    assert!(
+        format!("{defaulted:?}").contains("allow_kdbx3: false"),
+        "the options default must reject KDBX 3"
+    );
 }

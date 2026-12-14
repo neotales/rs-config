@@ -26,11 +26,10 @@ reload = ["neotales-config/reload"]
 # The version is required as well as the path: the path makes the local
 # workspace resolve this checkout, and the version is what a published package
 # records. Both crates are released together at the group version.
-neotales-config = { version = "0.1.0", path = "../config", default-features = false }
-# Published from rs-keepass. The local checkout was released as this version;
-# the public API used here is `KdbxFile`, `KdbxCredentials`, `KdbxReadLimits`,
-# `KdbxUuid`, and the document model.
-neotales-keepass = "0.0.0-alpha.6"
+neotales-config = { version = "=0.1.0", path = "../config", default-features = false }
+# Published from rs-keepass. The public API used here is `KdbxFile`,
+# `KdbxCredentials`, `KdbxReadLimits`, `KdbxUuid`, and the document model.
+neotales-keepass = "0.1.0"
 
 [dev-dependencies]
 # The benchmark harness; see the core crate's manifest for why the default

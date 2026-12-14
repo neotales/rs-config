@@ -83,8 +83,9 @@ impl Fixture {
 /// A vault with one entry that omits non-Title standard fields and one that stores each standard
 /// field as an explicitly empty `<String>`.
 ///
-/// Both are real KDBX files written by the published codec (`neotales-keepass` writes `Title`
-/// from `Entry::title` on save while omitting absent `UserName`, `Password`, `URL`, and `Notes`).
+/// Both are real KDBX files written by the published codec. `Entry::new` seeds a `Title`
+/// field, which serializes normally; the absent entry has no `UserName`, `Password`, `URL`, or
+/// `Notes` `<String>` elements.
 pub(crate) struct PresenceFixture {
     directory: TempDir,
     vault: PathBuf,
@@ -141,12 +142,9 @@ fn save_database(path: &Path, database: &KeePassDatabase) {
         database,
         &mut bytes,
         &mut credentials,
-        KdbxWriteOptions {
-            // A low AES-KDF cost keeps a generated fixture fast; it is not a
-            // recommendation for a real vault.
-            aes_kdf_rounds: 8,
-            ..KdbxWriteOptions::default()
-        },
+        // A low AES-KDF cost keeps a generated fixture fast; it is not a
+        // recommendation for a real vault.
+        KdbxWriteOptions::compatibility().with_aes_kdf_rounds(8),
         &KdbxReadLimits::default(),
     )
     .expect("save fixture vault");
@@ -156,8 +154,8 @@ fn save_database(path: &Path, database: &KeePassDatabase) {
 fn presence_database() -> KeePassDatabase {
     let mut database = KeePassDatabase::default();
 
-    // Only `Entry::title` is non-empty; the codec omits absent `UserName`, `Password`, `URL`, and
-    // `Notes` `<String>` elements on save.
+    // `Entry::new` seeds the `Title` field; the absent entry carries no other standard
+    // fields, so `UserName`, `Password`, `URL`, and `Notes` stay absent on save.
     let mut absent = Entry::new("standard-absent");
     absent.id = ENTRY_ABSENT;
     absent.set_field(text_field("probe", "absent", false));
@@ -179,10 +177,10 @@ fn database(token_a: &str, token_b: &str) -> KeePassDatabase {
 
     let mut entry_a = Entry::new(TITLE_A);
     entry_a.id = ENTRY_A;
-    entry_a.username = USERNAME_A.into();
-    entry_a.password = ProtectedValue::from_text(ENTRY_PASSWORD_A);
-    entry_a.url = URL_A.into();
-    entry_a.notes = NOTES_A.into();
+    entry_a.set_username_plaintext(USERNAME_A);
+    entry_a.set_password(ProtectedValue::from_text(ENTRY_PASSWORD_A));
+    entry_a.set_url_plaintext(URL_A);
+    entry_a.set_notes_plaintext(NOTES_A);
     entry_a.set_field(text_field("config.user", USERNAME_A, false));
     entry_a.set_field(text_field("config.password", ENTRY_PASSWORD_A, true));
     entry_a.set_field(text_field("config.token", token_a, true));
@@ -205,10 +203,9 @@ fn database(token_a: &str, token_b: &str) -> KeePassDatabase {
 }
 
 fn text_field(key: &str, value: &str, protected: bool) -> Field {
-    Field {
-        key: key.into(),
-        value: ProtectedValue::from_text(value),
-        protected,
-        protect_in_memory: protected,
+    if protected {
+        Field::from_protected(key, ProtectedValue::from_text(value))
+    } else {
+        Field::new(key, value)
     }
 }

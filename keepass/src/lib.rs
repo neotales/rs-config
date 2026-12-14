@@ -17,7 +17,11 @@
 //! # Contract
 //!
 //! - The KDBX path is explicit. The provider never searches a directory, reads a key file, or
-//!   prompts. The file is opened read-only, passed to the codec as a stream, and never written.
+//!   prompts. Only regular files are opened: the path is checked with `metadata` before opening
+//!   and the descriptor is re-checked after opening, so directories, FIFOs, devices, and sockets
+//!   fail with [`neotales_config::SourceError::unavailable`] without blocking or asking for
+//!   credentials. The open file is read-only, never written, and handed to the codec, which
+//!   reads it within the supplied [`neotales_keepass::KdbxReadLimits`] budgets.
 //! - [`CredentialFactory`] is called at most once for every load, after the mappings validate and
 //!   the file opens successfully. A load is the initial build, a manual
 //!   `neotales_config::Reload::refresh`, or a polling pass that actually loads because a watched
@@ -28,7 +32,11 @@
 //!   credential. The returned [`neotales_keepass::KdbxCredentials`] is dropped after that load.
 //! - [`KeePassFile::new`] requires [`neotales_keepass::KdbxReadLimits`]. [`KeePassOptions`]
 //!   defaults to [`neotales_keepass::KdbxReadLimits::default`] and lets callers override budgets
-//!   explicitly.
+//!   explicitly. The default has `allow_kdbx3 == false`, so legacy KDBX 3 vaults are rejected
+//!   unless the caller opts in with `.with_kdbx3(true)`. The password, when configured through
+//!   [`KeePassOptions`], is held in a zeroizing `SecretString` for the lifetime of the options
+//!   value and the built source across every reload, then wiped on drop; each load derives fresh
+//!   credentials from the factory and drops them when the load finishes.
 //! - With explicit [`Mapping`] rules, every mapping names an entry UUID, a field key, and a
 //!   configuration path. A mapped entry that is absent, a mapped field that is absent or not UTF-8,
 //!   a duplicate mapping, a duplicate path, a path that is a prefix of another path, an invalid
@@ -37,16 +45,18 @@
 //! - In tree mode (used by [`KeePassBuilderExt::with_keepass`], [`KeePassBuilderExt::with_keepass_options`]
 //!   with no explicit mappings, or [`KeePassFile::tree`]), groups become nested maps and each
 //!   entry's `Password` field maps to `<group>.<title>`. Entry `#<field>` keys are omitted by
-//!   default; enable them with [`KeePassOptions::include_fields`] (`true` for all fields) or
-//!   [`KeePassOptions::allowed_fields`] (allowlist of exact field keys). Use
-//!   [`KeePassOptions::include_paths`] to include only entries matching at least one group or
+//!   default; enable them with [`KeePassOptions::with_include_fields`] (`true` for all fields) or
+//!   [`KeePassOptions::with_allowed_field`] (allowlist of exact field keys). Use
+//!   [`KeePassOptions::with_include_path`] to include only entries matching at least one group or
 //!   entry path prefix. Duplicate titles, group/entry name collisions, and included entries without
 //!   a `Title` field reject the source. The recycle bin is skipped unless
-//!   [`KeePassOptions::include_recycle_bin`] is `true`.
+//!   [`KeePassOptions::with_include_recycle_bin`] is `true`.
 //! - A field value becomes [`neotales_config::Value::String`]. A field key is matched exactly and
 //!   case-sensitively against the entry's ordered field list. Presence comes from that list, not
 //!   from the codec's entry properties: an absent field rejects the source, and an explicitly
-//!   empty field is a present empty string. See [Field presence](#field-presence) for `Title`.
+//!   empty field is a present empty string. An entry without a `Password` field contributes no
+//!   password key in tree mode rather than failing. See [Field presence](#field-presence) for
+//!   `Title`.
 //! - Paths are split on [`KeePassFile::delimiter`], `.` by default. The supported set is the core
 //!   builder's: `.`, `:`, `/`, `,`, and `|`. To read the mapped paths back with a string path, the
 //!   core builder must use the same delimiter.
@@ -73,14 +83,13 @@
 //! empty value and reads as `""`.
 //!
 //! KeePassXC's KDBX XML writes the entry title as a normal
-//! `<String><Key>Title</Key><Value>…</Value></String>` element, so `Title` is not special: this
-//! provider reads it from the field list like any other key. The codec also exposes a separate
-//! [`neotales_keepass::Entry::title`], read from a `<Name>` element. That property is a plain
-//! `String`, never an `Option`, and `neotales-keepass` replaces a missing `<Name>`
-//! with the literal `"Entry"`, so it cannot distinguish an absent `<Name>` from an explicit
-//! `"Entry"`. This provider never reads `Entry::title`, and a vault without a literal `Title`
-//! field fails closed. Preserving `<Name>` presence would need an upstream codec change, but
-//! `<Name>` is not the conventional KDBX title field.
+//! `<String><Key>Title</Key><Value>…</Value></String>` element, so `Title` is a field-list entry
+//! like any other key. The codec also exposes [`neotales_keepass::Entry::title`], which returns
+//! the `Title` field only when it is present as plain unprotected text, and `None` when it is
+//! absent, memory-protected, or not UTF-8. This provider never reads `Entry::title`: a
+//! memory-protected `Title` must still map in tree mode, and only the field list distinguishes
+//! an absent `Title` (which fails closed) from a present-but-protected one. A vault without a
+//! literal `Title` field fails closed.
 //!
 //! # Secrets
 //!
@@ -114,13 +123,10 @@
 //! let filtered_vault = Builder::new()
 //!     .with_keepass_options(
 //!         "secrets/local.kdbx",
-//!         KeePassOptions {
-//!             password: Some("from-the-caller".into()),
-//!             allowed_fields: vec!["UserName".into()],
-//!             include_paths: vec!["database".into()],
-//!             optional: true,
-//!             ..KeePassOptions::default()
-//!         },
+//!         KeePassOptions::password("from-the-caller")
+//!             .with_allowed_field("UserName")
+//!             .with_include_path("database")
+//!             .with_optional(true),
 //!     )
 //!     .build()?;
 //! # let _user = filtered_vault.get::<String>("database.primary#UserName")?;
@@ -132,7 +138,7 @@ mod ext;
 mod mapping;
 mod source;
 
-pub use self::ext::{KeePassBuilderExt, KeePassOptions};
+pub use self::ext::{DEFAULT_MAX_KEY_FILE_BYTES, KeePassBuilderExt, KeePassOptions};
 pub use self::mapping::Mapping;
 pub use self::source::{CredentialFactory, KeePassFile};
 

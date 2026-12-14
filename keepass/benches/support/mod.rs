@@ -178,11 +178,9 @@ fn write_vault(path: &Path, entries: usize, rounds: u64, compression: KdbxCompre
         &database,
         &mut bytes,
         &mut credentials,
-        KdbxWriteOptions {
-            aes_kdf_rounds: rounds,
-            compression,
-            ..KdbxWriteOptions::default()
-        },
+        KdbxWriteOptions::compatibility()
+            .with_aes_kdf_rounds(rounds)
+            .with_compression(compression),
         &KdbxReadLimits::default(),
     )
     .expect("save fixture vault");
@@ -194,18 +192,22 @@ fn database(entries: usize) -> KeePassDatabase {
     for index in 0..entries {
         let mut entry = Entry::new(format!("bench-entry-{index:02}"));
         entry.id = entry_uuid(index);
-        entry.username = format!("fixture-user-{index:02}");
-        entry.password = ProtectedValue::from_text(format!("fixture-pass-{index:02}"));
-        entry.url = format!("https://fixture.example/entry/{index:02}");
-        entry.notes = format!("fixture notes {index:02}");
+        entry.set_username_plaintext(format!("fixture-user-{index:02}"));
+        entry.set_password(ProtectedValue::from_text(format!(
+            "fixture-pass-{index:02}"
+        )));
+        entry.set_url_plaintext(format!("https://fixture.example/entry/{index:02}"));
+        entry.set_notes_plaintext(format!("fixture notes {index:02}"));
 
         for (key, protected) in ENTRY_FIELDS {
-            entry.set_field(Field {
-                key: key.into(),
-                value: ProtectedValue::from_text(format!("fixture-value-{index:02}-{key}")),
-                protected,
-                protect_in_memory: protected,
-            });
+            if protected {
+                entry.set_field(Field::from_protected(
+                    key,
+                    ProtectedValue::from_text(format!("fixture-value-{index:02}-{key}")),
+                ));
+            } else {
+                entry.set_field(Field::new(key, format!("fixture-value-{index:02}-{key}")));
+            }
         }
         database.root.add_entry(entry);
     }
