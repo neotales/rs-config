@@ -20,6 +20,7 @@ use super::{
 /// The policy runs after the prefix is removed and the key is split, so `APP_HTTP.PORT` with
 /// [`Case::Lower`] becomes the components `http` and `port`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum Case {
     /// Keep the spelling from the environment.
     #[default]
@@ -133,12 +134,13 @@ impl Environment {
         environment
     }
 
-    /// Uses a fixed set of pairs.
+    /// Uses a fixed set of pairs, sorted once by original spelling.
     ///
     /// This is how a caller supplies an environment snapshot without touching the process
     /// environment. Values stay strings. Two pairs with the same name reject the source when it
     /// loads, even when the prefix selects neither copy: the winner would otherwise depend on the
-    /// order the pairs were supplied in.
+    /// order the pairs were supplied in. The pairs are sorted here, once, so a load never
+    /// re-sorts; sorting makes a collision after case folding visible in one fixed order.
     #[must_use]
     pub fn from_pairs<K, V>(pairs: impl IntoIterator<Item = (K, V)>) -> Self
     where
@@ -146,10 +148,12 @@ impl Environment {
         V: Into<String>,
     {
         let mut environment = Self::empty();
-        environment.pairs = pairs
+        let mut pairs = pairs
             .into_iter()
             .map(|(name, value)| (name.into(), value.into()))
-            .collect();
+            .collect::<Vec<(String, String)>>();
+        pairs.sort_by(|left, right| left.0.cmp(&right.0));
+        environment.pairs = pairs;
         environment
     }
 
@@ -206,7 +210,9 @@ impl Environment {
         if !self.from_process {
             return Ok(self.pairs.clone());
         }
-        pairs_from_os(std::env::vars_os())
+        let mut pairs = pairs_from_os(std::env::vars_os())?;
+        pairs.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(pairs)
     }
 
     fn build(&self) -> Result<Value, SourceError> {
@@ -214,10 +220,9 @@ impl Environment {
         // when the environment holds no selected name.
         self.keys.validate().map_err(|_| SourceError::invalid())?;
 
-        // Sorting makes a collision after case folding visible in one fixed order, whatever order
-        // the environment or the caller supplied.
-        let mut pairs = self.read_pairs()?;
-        pairs.sort_by(|left, right| left.0.cmp(&right.0));
+        // Pairs arrive sorted (once at construction, or at read for the process), so a collision
+        // after case folding resolves in one fixed order.
+        let pairs = self.read_pairs()?;
 
         // Two pairs with the same original name wait for the caller's iteration order to decide
         // which value wins, so reject rather than pick one. The check runs before the prefix is

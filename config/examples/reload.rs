@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Manual refresh; no thread and no watcher involved.
     println!("manual refresh: {:?}", reload.refresh());
 
-    let subscription = reload.subscribe();
+    let mut subscription = reload.subscribe();
     let watcher = reload.start_watching(Duration::from_millis(50))?;
 
     // Replace the file atomically so the poller never reads a half-written document.

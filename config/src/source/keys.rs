@@ -1,6 +1,6 @@
 //! Key selection and nesting shared by the opt-in providers.
 
-use std::collections::{BTreeMap, btree_map::Entry};
+use std::collections::BTreeMap;
 
 use crate::Value;
 
@@ -72,18 +72,18 @@ impl Keys {
         } else {
             Some(self.separator.as_deref().unwrap_or(self.delimiter.as_str()))
         };
-        let raw: Vec<&str> = match separator {
+        let mut components = Vec::new();
+        match separator {
             Some("") => return Err(KeyError),
-            Some(separator) => rest.split(separator).collect(),
-            None => vec![rest],
-        };
-
-        let mut components = Vec::with_capacity(raw.len());
-        for component in raw {
-            if component.is_empty() {
-                return Err(KeyError);
+            Some(separator) => {
+                for component in rest.split(separator) {
+                    if component.is_empty() {
+                        return Err(KeyError);
+                    }
+                    components.push(component.to_owned());
+                }
             }
-            components.push(component.to_owned());
+            None => components.push(rest.to_owned()),
         }
         Ok(Some(components))
     }
@@ -116,12 +116,21 @@ pub(crate) fn insert(
 
     let mut current = root;
     for component in parents {
-        let node = match current.entry(component.clone()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => entry.insert(Value::Map(BTreeMap::new())),
-        };
-        let Value::Map(map) = node else {
+        if matches!(current.get(component), Some(Value::Map(_))) {
+            if let Some(Value::Map(map)) = current.get_mut(component) {
+                current = map;
+                continue;
+            }
+            unreachable!()
+        }
+        if current.get(component).is_some() {
             return Err(KeyError);
+        }
+        let Value::Map(map) = current
+            .entry(component.clone())
+            .or_insert(Value::Map(BTreeMap::new()))
+        else {
+            unreachable!("the inserted value is a map")
         };
         current = map;
     }

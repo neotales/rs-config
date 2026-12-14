@@ -73,6 +73,7 @@ pub struct YamlFile {
     path: PathBuf,
     optional: bool,
     reload_on_change: bool,
+    max_bytes: usize,
 }
 
 #[allow(
@@ -101,6 +102,7 @@ impl YamlFile {
             path: path.into(),
             optional: false,
             reload_on_change: true,
+            max_bytes: crate::DEFAULT_MAX_FILE_BYTES,
         }
     }
 
@@ -141,6 +143,16 @@ impl YamlFile {
         self
     }
 
+    /// Sets the size cap for the file read, in bytes.
+    ///
+    /// The default is [`crate::DEFAULT_MAX_FILE_BYTES`] (`16` MiB). A file larger than the cap
+    /// rejects the source instead of being read unbounded.
+    #[must_use]
+    pub const fn max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
     /// Returns the configured path.
     ///
     /// The path is not part of any error or of this type's [`fmt::Debug`].
@@ -152,7 +164,7 @@ impl YamlFile {
 
 impl Source for YamlFile {
     fn load(&self) -> Result<Value, SourceError> {
-        let Some(text) = read_text(&self.path, self.optional)? else {
+        let Some(text) = read_text(&self.path, self.optional, self.max_bytes)? else {
             return Ok(Value::Map(BTreeMap::new()));
         };
         let value = parse(&text)?;
@@ -258,25 +270,23 @@ impl Receiver {
                 self.document = Some(value);
             }
             Some(Container::Sequence(items)) => items.push(value),
-            Some(Container::Mapping { map, key }) => match key.take() {
-                Some(key) => {
+            Some(Container::Mapping { map, key }) => {
+                if let Some(key) = key.take() {
+                    // The pending key's value becomes an entry; a repeated key would silently
+                    // drop one of the two values.
                     if map.insert(key, value).is_some() {
-                        // A duplicate key would silently drop one of the two values.
+                        self.failed = true;
+                    }
+                } else {
+                    let mut value = value;
+                    if let Value::String(text) = &mut value {
+                        *key = Some(std::mem::take(text));
+                    } else {
+                        // A non-string key cannot be addressed by a string path.
                         self.failed = true;
                     }
                 }
-                None => match value {
-                    Value::String(text) => *key = Some(text),
-                    // A non-string key cannot be addressed by a string path.
-                    Value::Null
-                    | Value::Bool(_)
-                    | Value::Integer(_)
-                    | Value::Float(_)
-                    | Value::DateTime(_)
-                    | Value::Array(_)
-                    | Value::Map(_) => self.failed = true,
-                },
-            },
+            }
         }
     }
 

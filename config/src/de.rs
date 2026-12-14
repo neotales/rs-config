@@ -32,6 +32,18 @@ pub(crate) enum Node<'a> {
     Str(&'a str),
 }
 
+/// One step of the path from the value handed to serde down to a node that failed.
+///
+/// Components are borrowed wherever the tree owns them, so a successful read allocates nothing
+/// for the path. They become owned strings only when an error is constructed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PathPart<'a> {
+    /// A map key.
+    Key(&'a str),
+    /// An array index.
+    Index(usize),
+}
+
 // The complete set of text a deserialization error can carry. Each label is written here, so no
 // caller-supplied expectation, field name, or custom message can appear in an error.
 const COMPATIBLE: &str = "a compatible value";
@@ -48,12 +60,12 @@ const DUPLICATE_FIELDS: &str = "a map without duplicate fields";
 /// It also carries the path from the value handed to serde down to the node that failed, when the
 /// accessors could see it. The path is used for source attribution and is never printed.
 #[derive(Clone, Debug)]
-pub(crate) struct DeError {
+pub(crate) struct DeError<'a> {
     expected: &'static str,
-    leaf: Option<Vec<String>>,
+    leaf: Option<Vec<PathPart<'a>>>,
 }
 
-impl DeError {
+impl<'a> DeError<'a> {
     fn mismatch(expected: &'static str) -> Self {
         Self {
             expected,
@@ -67,20 +79,20 @@ impl DeError {
     }
 
     /// The failing node's path relative to the value handed to serde, when it is known.
-    pub(crate) fn leaf(&self) -> Option<&[String]> {
+    pub(crate) fn leaf(&self) -> Option<&[PathPart<'a>]> {
         self.leaf.as_deref()
     }
 }
 
-impl fmt::Display for DeError {
+impl fmt::Display for DeError<'_> {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         output.write_str(self.expected)
     }
 }
 
-impl std::error::Error for DeError {}
+impl std::error::Error for DeError<'_> {}
 
-impl de::Error for DeError {
+impl de::Error for DeError<'_> {
     fn custom<T: fmt::Display>(_message: T) -> Self {
         // The message is dropped: a derived or caller-written `Deserialize` may put a value in it.
         Self::mismatch(COMPATIBLE)
@@ -121,11 +133,8 @@ impl de::Error for DeError {
 /// The innermost accessor records the component it descended through, and every enclosing
 /// accessor prepends its own. The result is the path from the value handed to serde to the node
 /// that failed, however deep the failure is.
-fn with_component(mut error: DeError, component: &str) -> DeError {
-    error
-        .leaf
-        .get_or_insert_default()
-        .insert(0, component.to_owned());
+fn with_component<'a>(mut error: DeError<'a>, component: PathPart<'a>) -> DeError<'a> {
+    error.leaf.get_or_insert_default().insert(0, component);
     error
 }
 
@@ -134,15 +143,15 @@ fn with_component(mut error: DeError, component: &str) -> DeError {
 /// An externally tagged payload lives under the variant name, which is a map key in the tree, so
 /// the path to a failure below it starts with that name. Without the component attribution would
 /// stop at the enum node and name the source of the map instead of the source of the leaf.
-fn in_variant<T>(
-    path: &mut Vec<String>,
-    variant: &str,
-    read: impl FnOnce(&mut Vec<String>) -> Result<T, DeError>,
-) -> Result<T, DeError> {
-    path.push(variant.to_owned());
+fn in_variant<'a, T>(
+    path: &mut Vec<PathPart<'a>>,
+    variant: &'a str,
+    read: impl FnOnce(&mut Vec<PathPart<'a>>) -> Result<T, DeError<'a>>,
+) -> Result<T, DeError<'a>> {
+    path.push(PathPart::Key(variant));
     let outcome = read(&mut *path);
     path.pop();
-    outcome.map_err(|error| with_component(error, variant))
+    outcome.map_err(|error| with_component(error, PathPart::Key(variant)))
 }
 
 /// The node as an exact integer.
@@ -167,7 +176,7 @@ fn exact_f32(number: f64) -> Option<f32> {
     (f64::from(narrowed) == number).then_some(narrowed)
 }
 
-fn visit_integer<'de, V: Visitor<'de>>(number: i128, visitor: V) -> Result<V::Value, DeError> {
+fn visit_integer<'de, V: Visitor<'de>>(number: i128, visitor: V) -> Result<V::Value, DeError<'de>> {
     if let Ok(value) = i64::try_from(number) {
         visitor.visit_i64(value)
     } else if let Ok(value) = u64::try_from(number) {
@@ -180,23 +189,24 @@ fn visit_integer<'de, V: Visitor<'de>>(number: i128, visitor: V) -> Result<V::Va
 /// One node being deserialized, with the path from the value handed to serde.
 ///
 /// The path is pushed and popped by the accessors as they descend, so a failure anywhere below the
-/// root records the full path to the node that failed.
+/// root records the full path to the node that failed. Components are borrowed, so a successful
+/// read allocates nothing for the path.
 pub(crate) struct Cursor<'a, 'p> {
     node: Node<'a>,
-    path: &'p mut Vec<String>,
+    path: &'p mut Vec<PathPart<'a>>,
 }
 
 impl<'a, 'p> Cursor<'a, 'p> {
     /// Wraps one node, recording descent into `path`.
-    pub(crate) const fn new(node: Node<'a>, path: &'p mut Vec<String>) -> Self {
+    pub(crate) const fn new(node: Node<'a>, path: &'p mut Vec<PathPart<'a>>) -> Self {
         Self { node, path }
     }
 }
 
 impl<'de> Deserializer<'de> for Cursor<'de, '_> {
-    type Error = DeError;
+    type Error = DeError<'de>;
 
-    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         let Self { node, path } = self;
         match node {
             Node::Str(text) => visitor.visit_borrowed_str(text),
@@ -223,14 +233,14 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
         }
     }
 
-    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         match self.node {
             Node::Value(Value::Null) => visitor.visit_none(),
             _ => visitor.visit_some(self),
         }
     }
 
-    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         match self.node {
             Node::Value(Value::Null) => visitor.visit_unit(),
             _ => Err(DeError::mismatch("null")),
@@ -241,7 +251,7 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
         self,
         _name: &'static str,
         visitor: V,
-    ) -> Result<V::Value, DeError> {
+    ) -> Result<V::Value, DeError<'de>> {
         self.deserialize_unit(visitor)
     }
 
@@ -249,7 +259,7 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
         self,
         name: &'static str,
         visitor: V,
-    ) -> Result<V::Value, DeError> {
+    ) -> Result<V::Value, DeError<'de>> {
         let Self { node, path } = self;
         if name == crate::value::DESERIALIZE_NAME {
             return match node {
@@ -262,14 +272,14 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
         visitor.visit_newtype_struct(Cursor { node, path })
     }
 
-    fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         match self.node {
             Node::Value(Value::Bool(flag)) => visitor.visit_bool(*flag),
             _ => Err(DeError::mismatch("a boolean")),
         }
     }
 
-    fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         exact_integer(self.node)
             .and_then(|number| i8::try_from(number).ok())
             .map_or_else(
@@ -278,7 +288,7 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
             )
     }
 
-    fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         exact_integer(self.node)
             .and_then(|number| i16::try_from(number).ok())
             .map_or_else(
@@ -287,7 +297,7 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
             )
     }
 
-    fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         exact_integer(self.node)
             .and_then(|number| i32::try_from(number).ok())
             .map_or_else(
@@ -296,7 +306,7 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
             )
     }
 
-    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_i64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         exact_integer(self.node)
             .and_then(|number| i64::try_from(number).ok())
             .map_or_else(
@@ -305,14 +315,14 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
             )
     }
 
-    fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         exact_integer(self.node).map_or_else(
             || Err(DeError::mismatch("a signed integer")),
             |value| visitor.visit_i128(value),
         )
     }
 
-    fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         exact_integer(self.node)
             .and_then(|number| u8::try_from(number).ok())
             .map_or_else(
@@ -321,7 +331,7 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
             )
     }
 
-    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         exact_integer(self.node)
             .and_then(|number| u16::try_from(number).ok())
             .map_or_else(
@@ -330,7 +340,7 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
             )
     }
 
-    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         exact_integer(self.node)
             .and_then(|number| u32::try_from(number).ok())
             .map_or_else(
@@ -339,7 +349,7 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
             )
     }
 
-    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         exact_integer(self.node)
             .and_then(|number| u64::try_from(number).ok())
             .map_or_else(
@@ -348,7 +358,7 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
             )
     }
 
-    fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         exact_integer(self.node)
             .and_then(|number| u128::try_from(number).ok())
             .map_or_else(
@@ -357,7 +367,7 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
             )
     }
 
-    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         let number = match self.node {
             Node::Value(Value::Float(number)) => exact_f32(*number),
             _ => None,
@@ -372,18 +382,18 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
         )
     }
 
-    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         match self.node {
             Node::Value(Value::Float(number)) => visitor.visit_f64(*number),
             _ => Err(DeError::mismatch("a 64-bit float")),
         }
     }
 
-    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         self.deserialize_str(visitor)
     }
 
-    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         match self.node {
             Node::Str(text) => visitor.visit_borrowed_str(text),
             Node::Value(Value::String(text)) => visitor.visit_borrowed_str(text),
@@ -391,19 +401,19 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
         }
     }
 
-    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         self.deserialize_str(visitor)
     }
 
-    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         self.deserialize_any(visitor)
     }
 
-    fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         self.deserialize_any(visitor)
     }
 
-    fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         match self.node {
             Node::Value(Value::Array(items)) => visitor.visit_seq(SequenceAccess {
                 items: items.iter(),
@@ -418,7 +428,7 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
         self,
         len: usize,
         visitor: V,
-    ) -> Result<V::Value, DeError> {
+    ) -> Result<V::Value, DeError<'de>> {
         fixed_sequence(self.node, len, visitor, self.path)
     }
 
@@ -427,11 +437,11 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
         _name: &'static str,
         len: usize,
         visitor: V,
-    ) -> Result<V::Value, DeError> {
+    ) -> Result<V::Value, DeError<'de>> {
         fixed_sequence(self.node, len, visitor, self.path)
     }
 
-    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         match self.node {
             Node::Value(Value::Map(map)) => visitor.visit_map(MapAccessor {
                 entries: map.iter(),
@@ -447,7 +457,7 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
         _name: &'static str,
         _fields: &'static [&'static str],
         visitor: V,
-    ) -> Result<V::Value, DeError> {
+    ) -> Result<V::Value, DeError<'de>> {
         match self.node {
             Node::Value(Value::Map(map)) => visitor.visit_map(MapAccessor {
                 entries: map.iter(),
@@ -463,7 +473,7 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
         _name: &'static str,
         _variants: &'static [&'static str],
         visitor: V,
-    ) -> Result<V::Value, DeError> {
+    ) -> Result<V::Value, DeError<'de>> {
         let Self { node, path } = self;
         match node {
             Node::Str(variant) => visitor.visit_enum(EnumAccessor {
@@ -490,11 +500,14 @@ impl<'de> Deserializer<'de> for Cursor<'de, '_> {
         }
     }
 
-    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_identifier<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError<'de>> {
         self.deserialize_str(visitor)
     }
 
-    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+    fn deserialize_ignored_any<V: Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, DeError<'de>> {
         visitor.visit_unit()
     }
 }
@@ -507,8 +520,8 @@ fn fixed_sequence<'de, 'p, V: Visitor<'de>>(
     node: Node<'de>,
     len: usize,
     visitor: V,
-    path: &'p mut Vec<String>,
-) -> Result<V::Value, DeError> {
+    path: &'p mut Vec<PathPart<'de>>,
+) -> Result<V::Value, DeError<'de>> {
     match node {
         Node::Value(Value::Array(items)) if items.len() == len => {
             visitor.visit_seq(SequenceAccess {
@@ -524,28 +537,28 @@ fn fixed_sequence<'de, 'p, V: Visitor<'de>>(
 struct SequenceAccess<'de, 'p> {
     items: slice::Iter<'de, Value>,
     index: usize,
-    path: &'p mut Vec<String>,
+    path: &'p mut Vec<PathPart<'de>>,
 }
 
 impl<'de> SeqAccess<'de> for SequenceAccess<'de, '_> {
-    type Error = DeError;
+    type Error = DeError<'de>;
 
     fn next_element_seed<T: DeserializeSeed<'de>>(
         &mut self,
         seed: T,
-    ) -> Result<Option<T::Value>, DeError> {
+    ) -> Result<Option<T::Value>, DeError<'de>> {
         let Some(item) = self.items.next() else {
             return Ok(None);
         };
         let index = self.index;
         self.index += 1;
-        let component = index.to_string();
-        self.path.push(component.clone());
+        let component = PathPart::Index(index);
+        self.path.push(component);
         let outcome = seed.deserialize(Cursor::new(Node::Value(item), &mut *self.path));
         self.path.pop();
         outcome
             .map(Some)
-            .map_err(|error| with_component(error, &component))
+            .map_err(|error| with_component(error, component))
     }
 
     fn size_hint(&self) -> Option<usize> {
@@ -556,16 +569,16 @@ impl<'de> SeqAccess<'de> for SequenceAccess<'de, '_> {
 struct MapAccessor<'de, 'p> {
     entries: btree_map::Iter<'de, String, Value>,
     pending: Option<(&'de String, &'de Value)>,
-    path: &'p mut Vec<String>,
+    path: &'p mut Vec<PathPart<'de>>,
 }
 
 impl<'de> MapAccess<'de> for MapAccessor<'de, '_> {
-    type Error = DeError;
+    type Error = DeError<'de>;
 
     fn next_key_seed<K: DeserializeSeed<'de>>(
         &mut self,
         seed: K,
-    ) -> Result<Option<K::Value>, DeError> {
+    ) -> Result<Option<K::Value>, DeError<'de>> {
         match self.entries.next() {
             Some((key, value)) => {
                 self.pending = Some((key, value));
@@ -576,22 +589,26 @@ impl<'de> MapAccess<'de> for MapAccessor<'de, '_> {
         }
     }
 
-    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, DeError> {
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, DeError<'de>> {
         let (key, value) = self
             .pending
             .take()
             .ok_or_else(|| DeError::mismatch("a map value"))?;
-        self.path.push(key.clone());
+        let component = PathPart::Key(key.as_str());
+        self.path.push(component);
         let outcome = seed.deserialize(Cursor::new(Node::Value(value), &mut *self.path));
         self.path.pop();
-        outcome.map_err(|error| with_component(error, key))
+        outcome.map_err(|error| with_component(error, component))
     }
 }
 
 struct EnumAccessor<'de, 'p> {
     variant: &'de str,
     value: Option<&'de Value>,
-    path: &'p mut Vec<String>,
+    path: &'p mut Vec<PathPart<'de>>,
 }
 
 #[allow(
@@ -599,13 +616,13 @@ struct EnumAccessor<'de, 'p> {
     reason = "the associated `Variant` type names the path borrow, so `'p` must stay in scope"
 )]
 impl<'de, 'p> de::EnumAccess<'de> for EnumAccessor<'de, 'p> {
-    type Error = DeError;
+    type Error = DeError<'de>;
     type Variant = VariantAccessor<'de, 'p>;
 
     fn variant_seed<K: DeserializeSeed<'de>>(
         self,
         seed: K,
-    ) -> Result<(K::Value, Self::Variant), DeError> {
+    ) -> Result<(K::Value, Self::Variant), DeError<'de>> {
         let variant = seed.deserialize(Cursor::new(Node::Str(self.variant), self.path))?;
         Ok((
             variant,
@@ -621,23 +638,29 @@ impl<'de, 'p> de::EnumAccess<'de> for EnumAccessor<'de, 'p> {
 struct VariantAccessor<'de, 'p> {
     variant: &'de str,
     value: Option<&'de Value>,
-    path: &'p mut Vec<String>,
+    path: &'p mut Vec<PathPart<'de>>,
 }
 
 impl<'de> VariantAccess<'de> for VariantAccessor<'de, '_> {
-    type Error = DeError;
+    type Error = DeError<'de>;
 
-    fn unit_variant(self) -> Result<(), DeError> {
+    fn unit_variant(self) -> Result<(), DeError<'de>> {
         let Self { variant, value, .. } = self;
         match value {
             None => Ok(()),
             // The offending node is the value stored under the variant key, so the path names the
             // variant even though nothing is read.
-            Some(_) => Err(with_component(DeError::mismatch("a unit variant"), variant)),
+            Some(_) => Err(with_component(
+                DeError::mismatch("a unit variant"),
+                PathPart::Key(variant),
+            )),
         }
     }
 
-    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, DeError> {
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(
+        self,
+        seed: T,
+    ) -> Result<T::Value, DeError<'de>> {
         let Self {
             variant,
             value,
@@ -651,7 +674,11 @@ impl<'de> VariantAccess<'de> for VariantAccessor<'de, '_> {
         })
     }
 
-    fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, DeError> {
+    fn tuple_variant<V: Visitor<'de>>(
+        self,
+        len: usize,
+        visitor: V,
+    ) -> Result<V::Value, DeError<'de>> {
         let Self {
             variant,
             value,
@@ -669,7 +696,7 @@ impl<'de> VariantAccess<'de> for VariantAccessor<'de, '_> {
         self,
         _fields: &'static [&'static str],
         visitor: V,
-    ) -> Result<V::Value, DeError> {
+    ) -> Result<V::Value, DeError<'de>> {
         let Self {
             variant,
             value,
@@ -693,10 +720,10 @@ impl<'de> VariantAccess<'de> for VariantAccessor<'de, '_> {
 mod tests {
     use serde::Deserialize;
 
-    use super::{Cursor, Node};
+    use super::{Cursor, Node, PathPart};
     use crate::value::Value;
 
-    fn read<T: for<'de> Deserialize<'de>>(value: &Value) -> Result<T, super::DeError> {
+    fn read<T: for<'de> Deserialize<'de>>(value: &Value) -> Result<T, super::DeError<'_>> {
         let mut leaf = Vec::new();
         T::deserialize(Cursor::new(Node::Value(value), &mut leaf))
     }
@@ -846,12 +873,12 @@ mod tests {
         assert_eq!(error.expected(), "an unsigned 16-bit integer");
         assert_eq!(
             error.leaf(),
-            Some(&["http".to_owned(), "port".to_owned()][..])
+            Some(&[PathPart::Key("http"), PathPart::Key("port")][..])
         );
 
         let value = Value::array([Value::from(1_i64), Value::from("two")]);
         let error = read::<Vec<u8>>(&value).unwrap_err();
-        assert_eq!(error.leaf(), Some(&["1".to_owned()][..]));
+        assert_eq!(error.leaf(), Some(&[PathPart::Index(1)][..]));
     }
 
     #[test]
@@ -866,7 +893,8 @@ mod tests {
             }
         }
 
-        let error = read::<Strict>(&Value::from("fixture-secret-9f3a2c")).unwrap_err();
+        let secret = Value::from("fixture-secret-9f3a2c");
+        let error = read::<Strict>(&secret).unwrap_err();
         assert!(!error.expected().contains("fixture-secret-9f3a2c"));
         assert!(!format!("{error}").contains("fixture-secret-9f3a2c"));
     }
@@ -886,7 +914,8 @@ mod tests {
             }
         }
 
-        let error = read::<Finicky>(&Value::from("fixture-secret-9f3a2c")).unwrap_err();
+        let secret = Value::from("fixture-secret-9f3a2c");
+        let error = read::<Finicky>(&secret).unwrap_err();
         let shown = format!("{error}");
         let debugged = format!("{error:?}");
         for text in [&shown, &debugged, &error.expected().to_owned()] {
@@ -899,5 +928,102 @@ mod tests {
                 "the value reached the error: {text}"
             );
         }
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Flattened {
+        port: u16,
+        #[serde(flatten)]
+        extra: std::collections::BTreeMap<String, String>,
+    }
+
+    #[test]
+    fn flatten_collects_the_remaining_keys() {
+        let value = Value::map([
+            ("port", Value::from(8080_i64)),
+            ("host", Value::from("localhost")),
+            ("name", Value::from("neo")),
+        ]);
+        let read_back = read::<Flattened>(&value).unwrap();
+        assert_eq!(read_back.port, 8080);
+        assert_eq!(read_back.extra["host"], "localhost");
+        assert_eq!(read_back.extra["name"], "neo");
+        assert_eq!(read_back.extra.len(), 2);
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct WithDefault {
+        #[serde(default)]
+        port: u16,
+        #[serde(default)]
+        host: Option<String>,
+    }
+
+    #[test]
+    fn default_fills_absent_fields() {
+        let value = Value::Map(std::collections::BTreeMap::new());
+        let read_back = read::<WithDefault>(&value).unwrap();
+        assert_eq!(read_back.port, 0);
+        assert_eq!(read_back.host, None);
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(untagged)]
+    enum Shape {
+        Count(u16),
+        Text(String),
+        Points(Vec<u8>),
+    }
+
+    #[test]
+    fn untagged_enum_selects_by_shape() {
+        assert_eq!(read::<Shape>(&Value::from(7_i64)).unwrap(), Shape::Count(7));
+        assert_eq!(
+            read::<Shape>(&Value::from("hi")).unwrap(),
+            Shape::Text("hi".to_owned())
+        );
+        assert_eq!(
+            read::<Shape>(&Value::array([Value::from(1_i64), Value::from(2_i64)])).unwrap(),
+            Shape::Points(vec![1, 2])
+        );
+        assert!(read::<Shape>(&Value::Bool(true)).is_err());
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(tag = "type", content = "value")]
+    enum Adjacent {
+        Number { n: u16 },
+    }
+
+    #[test]
+    fn adjacently_tagged_enum_reads_its_payload() {
+        let value = Value::map([
+            ("type", Value::from("Number")),
+            ("value", Value::map([("n", Value::from(3_i64))])),
+        ]);
+        assert_eq!(read::<Adjacent>(&value).unwrap(), Adjacent::Number { n: 3 });
+    }
+
+    #[test]
+    fn byte_vectors_and_chars_follow_the_strict_kinds() {
+        let value = Value::array([Value::from(1_i64), Value::from(2_i64)]);
+        assert_eq!(read::<Vec<u8>>(&value).unwrap(), vec![1, 2]);
+        assert!(read::<Vec<u8>>(&Value::from("bytes")).is_err());
+        assert_eq!(read::<char>(&Value::from("x")).unwrap(), 'x');
+        assert!(read::<char>(&Value::from(120_i64)).is_err());
+        assert!(read::<char>(&Value::from("xy")).is_err());
+        assert!(read::<Vec<bool>>(&value).is_err());
+    }
+
+    #[test]
+    fn an_unsigned_wide_integer_reads_only_as_wide_unsigned() {
+        // `u128::from(i128::MAX) + 1` does not fit `Value::Integer`.
+        let above_i128_max = Value::Integer(i128::MAX);
+        assert_eq!(read::<u128>(&above_i128_max).unwrap(), i128::MAX as u128);
+        assert!(read::<i64>(&above_i128_max).is_err());
+        assert!(read::<u128>(&Value::from(-1_i64)).is_err());
+        // A `u128` magnitude above `i128::MAX` is unrepresentable in a `Value`.
+        let too_big = (i128::MAX as u128) + 1;
+        assert!(i128::try_from(too_big).is_err());
     }
 }

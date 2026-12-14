@@ -29,9 +29,9 @@ use super::{Source, file::read_text};
 /// every Unicode space separator (`Zs`) plus U+0009..=U+000D, U+2028, U+2029, and U+FEFF.
 ///
 /// The file is read again on every [`Source::load`]; there is no watcher and no cached document.
-/// The document root must be an object. A later member with the same name replaces the earlier
-/// one, and the resulting map is sorted by name. An array root, a scalar root, and an empty
-/// document reject the source.
+/// The document root must be an object. A repeated member name rejects the source, and the
+/// resulting map is sorted by name. An array root, a scalar root, and an empty document reject
+/// the source. Nesting deeper than [`crate::MAX_DEPTH`] is rejected before the parser runs.
 ///
 /// By default the file is required and its path is watched. [`Self::optional`] and
 /// [`Self::reload_on_change`] change those two defaults independently: an optional source treats
@@ -74,6 +74,7 @@ pub struct Json5File {
     path: PathBuf,
     optional: bool,
     reload_on_change: bool,
+    max_bytes: usize,
 }
 
 #[allow(
@@ -102,6 +103,7 @@ impl Json5File {
             path: path.into(),
             optional: false,
             reload_on_change: true,
+            max_bytes: crate::DEFAULT_MAX_FILE_BYTES,
         }
     }
 
@@ -142,6 +144,16 @@ impl Json5File {
         self
     }
 
+    /// Sets the size cap for the file read, in bytes.
+    ///
+    /// The default is [`crate::DEFAULT_MAX_FILE_BYTES`] (`16` MiB). A file larger than the cap
+    /// rejects the source instead of being read unbounded.
+    #[must_use]
+    pub const fn max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
     /// Returns the configured path.
     ///
     /// The path is not part of any error or of this type's [`fmt::Debug`].
@@ -153,7 +165,7 @@ impl Json5File {
 
 impl Source for Json5File {
     fn load(&self) -> Result<Value, SourceError> {
-        let Some(text) = read_text(&self.path, self.optional)? else {
+        let Some(text) = read_text(&self.path, self.optional, self.max_bytes)? else {
             return Ok(Value::Map(BTreeMap::new()));
         };
         let value = parse(&text)?;
@@ -173,7 +185,13 @@ impl Source for Json5File {
 }
 
 /// Parses one JSON5 document and keeps every number exact where the model can.
+///
+/// The lexical depth pre-scan runs first: nesting deeper than [`crate::MAX_DEPTH`] is rejected
+/// without calling `json5`, so a hostile document cannot recurse the parser into a stack abort.
 fn parse(text: &str) -> Result<Value, SourceError> {
+    if !within_depth_bound(text) {
+        return Err(SourceError::invalid());
+    }
     let mut tokens = Tokens::new(text);
     let mut deserializer = json5::Deserializer::from_str(text);
     let parsed = Json5Seed {
@@ -192,6 +210,46 @@ fn parse(text: &str) -> Result<Value, SourceError> {
         Err(error) if error.code() == Some(json5::ErrorCode::EofParsingValue) => Ok(value),
         _ => Err(SourceError::invalid()),
     }
+}
+
+/// Reports whether the nesting of `{`/`[` never exceeds [`crate::MAX_DEPTH`].
+///
+/// The scan is O(n): single- and double-quoted strings (with backslash escapes) and `//` and
+/// `/* */` comments are skipped, so a bracket inside a string or a comment cannot count. It stops
+/// as soon as the bound is passed.
+fn within_depth_bound(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut depth = 0_usize;
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'"' | b'\'' => index = skip_string(bytes, index),
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                index = skip_line_comment(text, index + 2);
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index += 2;
+                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
+                {
+                    index += 1;
+                }
+                index = (index + 2).min(bytes.len());
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > crate::MAX_DEPTH {
+                    return false;
+                }
+                index += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+    true
 }
 
 /// One number token, taken from the document text in order.
@@ -595,7 +653,10 @@ impl<'de> Visitor<'de> for Json5Visitor<'_> {
             let value = map.next_value_seed(Json5Seed {
                 tokens: &mut *self.tokens,
             })?;
-            entries.insert(key, value);
+            // A repeated member name is ambiguous; reject rather than keep the later one.
+            if entries.insert(key, value).is_some() {
+                return Err(de::Error::custom("a duplicate member name"));
+            }
         }
         Ok(Value::Map(entries))
     }
@@ -893,8 +954,24 @@ b",
     }
 
     #[test]
-    fn a_later_duplicate_member_wins() {
-        let document = map("{ port: 8080, port: 9090 }");
-        assert_eq!(document["port"], Value::Integer(9090));
+    fn a_duplicate_member_is_rejected() {
+        let error = parse("{ port: 8080, port: 9090 }").unwrap_err();
+        assert_eq!(error.kind(), SourceErrorKind::Invalid);
+    }
+
+    #[test]
+    fn nesting_past_the_depth_bound_is_rejected_before_parsing() {
+        let depth = crate::MAX_DEPTH + 1;
+        let mut document = String::from("{ a:");
+        for _ in 0..depth {
+            document.push_str(" { a:");
+        }
+        document.push('1');
+        for _ in 0..depth {
+            document.push('}');
+        }
+        document.push('}');
+        let error = parse(&document).unwrap_err();
+        assert_eq!(error.kind(), SourceErrorKind::Invalid);
     }
 }

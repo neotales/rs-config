@@ -109,6 +109,19 @@ impl Arguments {
         Self::new(argv)
     }
 
+    /// Uses the supplied string-like tokens as the complete argument vector.
+    ///
+    /// A convenience over [`Self::new`] for callers holding `String`-like items: each item is
+    /// converted into an [`OsString`].
+    #[must_use]
+    pub fn from_strs<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        Self::new(args.into_iter().map(|arg| OsString::from(arg.into())))
+    }
+
     /// Splits a switch key on `separator` into nested maps.
     ///
     /// An explicit separator overrides the builder's delimiter. An empty separator rejects the

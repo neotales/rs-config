@@ -121,6 +121,23 @@ pub use self::error::{Error, SourceError, SourceErrorKind};
 #[cfg(feature = "reload")]
 pub use self::reload::{RefreshOutcome, Reload, Subscription, WatchError, Watcher};
 pub use self::source::Source;
+/// The default size cap for file providers, in bytes.
+///
+/// A regular file larger than this is rejected instead of being read unbounded. Every file
+/// provider accepts a `max_bytes` override to change it.
+#[cfg(any(
+    feature = "dotenv",
+    feature = "json",
+    feature = "json5",
+    feature = "jsonc",
+    feature = "toml",
+    feature = "yaml",
+    feature = "ini",
+    feature = "reload"
+))]
+pub use self::source::file::DEFAULT_MAX_FILE_BYTES;
+/// The greatest depth a merged tree may nest before it is rejected.
+pub use self::value::MAX_DEPTH;
 pub use self::value::{DateTime, Value};
 
 #[cfg(feature = "args")]

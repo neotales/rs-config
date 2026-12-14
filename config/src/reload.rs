@@ -132,7 +132,7 @@
 //! assert!(reload.refresh().is_unchanged());
 //!
 //! // A subscription receives a future published change, with a caller-chosen bound.
-//! let subscription = reload.subscribe();
+//! let mut subscription = reload.subscribe();
 //! assert!(subscription.recv_timeout(Duration::from_millis(10)).is_err());
 //! # Ok::<(), neotales_config::Error>(())
 //! ```
@@ -170,6 +170,7 @@ use crate::{
 /// published. `Failed` means a source could not be read, parsed, or represented; the previously
 /// published snapshot is still current.
 #[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum RefreshOutcome {
     /// The sources loaded, but produced the snapshot that is already published.
     Unchanged,
@@ -391,6 +392,11 @@ impl Reload {
     /// `interval`, even when no watched file changed. No thread is created unless this method is
     /// called. The returned [`Watcher`] stops and joins the thread on [`Watcher::stop`] or on drop.
     ///
+    /// Starting two watchers on one holder is allowed but redundant: both poll the same files
+    /// and refreshes are serialized, so prefer one watcher per holder. Intervals below about
+    /// 10 milliseconds rarely hide a real change and burn file reads; use at least 10 ms, and
+    /// prefer 100 ms or more for production polling.
+    ///
     /// # Errors
     ///
     /// Returns [`WatchError::NoWatchableSources`] when no registered source reports a path, and
@@ -523,7 +529,7 @@ impl Subscription {
     /// # Errors
     ///
     /// Returns [`RecvError`] when the holder has been dropped.
-    pub fn recv(&self) -> Result<Config, RecvError> {
+    pub fn recv(&mut self) -> Result<Config, RecvError> {
         loop {
             match self.try_take() {
                 Ok(config) => return Ok(config),
@@ -547,7 +553,7 @@ impl Subscription {
     ///
     /// Returns [`RecvTimeoutError::Timeout`] when no change arrived in time, and
     /// [`RecvTimeoutError::Disconnected`] when the holder has been dropped.
-    pub fn recv_timeout(&self, timeout: Duration) -> Result<Config, RecvTimeoutError> {
+    pub fn recv_timeout(&mut self, timeout: Duration) -> Result<Config, RecvTimeoutError> {
         let start = Instant::now();
         loop {
             match self.try_take() {
@@ -599,12 +605,13 @@ impl Subscription {
         let snapshot = Arc::clone(&published.snapshot);
         drop(published);
         self.seen.set(generation);
-        Ok(Config::root(snapshot, inner.delimiter))
+        Ok(Config::from_snapshot(snapshot, inner.delimiter))
     }
 }
 
 /// Why a polling watcher could not be started.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum WatchError {
     /// No registered source reports a file path, so there is nothing to poll.
     NoWatchableSources,
@@ -703,7 +710,7 @@ struct Published {
 impl Inner {
     fn config(&self) -> Config {
         let published = read(&self.published);
-        Config::root(Arc::clone(&published.snapshot), self.delimiter)
+        Config::from_snapshot(Arc::clone(&published.snapshot), self.delimiter)
     }
 
     fn generation(&self) -> u64 {
@@ -863,14 +870,35 @@ impl Fingerprints {
 }
 
 impl Fingerprint {
+    /// Fingerprints one path, refusing non-regular files and oversized files.
+    ///
+    /// A FIFO, device, socket, or directory returns [`Fingerprint::Unreadable`] without being
+    /// opened, so a watched `/dev/zero` or FIFO can never hang the poll. A file larger than
+    /// [`crate::source::file::DEFAULT_MAX_FILE_BYTES`] is also unreadable rather than read
+    /// forever. The opened descriptor is re-checked, defeating a swap between the checks.
     fn of(path: &Path) -> Self {
-        // The open and read results decide. There is no existence check that a file could appear or
-        // vanish between, and only NotFound is an absence.
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.file_type().is_file() => {}
+            Err(error) if crate::source::file::is_true_not_found(path, &error) => {
+                return Self::Absent;
+            }
+            _ => return Self::Unreadable,
+        }
         match File::open(path) {
-            Ok(file) => match fingerprint_reader(file) {
-                Ok(value) => Self::Present(value),
-                Err(_) => Self::Unreadable,
-            },
+            Ok(file) => {
+                let meta = match file.metadata() {
+                    Ok(meta) if meta.file_type().is_file() => meta,
+                    _ => return Self::Unreadable,
+                };
+                if meta.len() > crate::source::file::DEFAULT_MAX_FILE_BYTES as u64 {
+                    return Self::Unreadable;
+                }
+                let bounded = file.take(crate::source::file::DEFAULT_MAX_FILE_BYTES as u64);
+                match fingerprint_reader(bounded) {
+                    Ok(value) => Self::Present(value),
+                    Err(_) => Self::Unreadable,
+                }
+            }
             Err(error) if crate::source::file::is_true_not_found(path, &error) => Self::Absent,
             Err(_) => Self::Unreadable,
         }

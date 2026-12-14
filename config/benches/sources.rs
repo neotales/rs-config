@@ -210,6 +210,36 @@ fn memory(criterion: &mut Criterion) {
         });
     });
     group.finish();
+
+    // Hot read paths on the built snapshot.
+    let config = Builder::new()
+        .memory("defaults", defaults)
+        .memory("overlay", support::overlay())
+        .build()
+        .expect("hot-path build");
+    let mut group = criterion.benchmark_group("hot-path");
+    group.bench_function("get", |bencher| {
+        bencher.iter(|| {
+            black_box(config.get::<u16>("http.port").expect("http.port"));
+        });
+    });
+    group.bench_function("origin", |bencher| {
+        bencher.iter(|| {
+            black_box(config.origin("http.port").expect("http.port origin"));
+        });
+    });
+    group.bench_function("child", |bencher| {
+        bencher.iter(|| {
+            black_box(config.child("http").expect("http child"));
+        });
+    });
+    group.bench_function("focused_get", |bencher| {
+        bencher.iter(|| {
+            let http = config.child("http").expect("http child");
+            black_box(http.get::<u16>("port").expect("http.port"));
+        });
+    });
+    group.finish();
 }
 
 #[cfg(feature = "json")]

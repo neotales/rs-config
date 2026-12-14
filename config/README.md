@@ -235,7 +235,7 @@ let reload = Builder::new()
 let outcome = reload.refresh();
 println!("{outcome:?}");
 
-let subscription = reload.subscribe();
+let mut subscription = reload.subscribe();
 let watcher = reload
     .start_watching(Duration::from_millis(250))
     .expect("a file source is watchable");

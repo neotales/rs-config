@@ -28,10 +28,9 @@ use super::{Source, file::read_text};
 /// only its own contribution to the watched path list. A poll loads every source when any watched
 /// path changes, and the path stays watched if another source reports it.
 ///
-/// The document root must be an object. Object members keep their document order for duplicate
-/// detection, and a later member with the same name replaces the earlier one; the resulting map is
-/// sorted by name, as every [`Value::Map`] is. An array root, a scalar root, and an empty document
-/// reject the source.
+/// The document root must be an object. A repeated member name rejects the source; the resulting
+/// map is sorted by name, as every [`Value::Map`] is. An array root, a scalar root, and an empty
+/// document reject the source.
 ///
 /// Numbers are exact. An integer literal is held as [`Value::Integer`] up to `i128` and an integer
 /// outside that range rejects the source instead of being rounded through a float. A float literal
@@ -67,6 +66,7 @@ pub struct JsonFile {
     path: PathBuf,
     optional: bool,
     reload_on_change: bool,
+    max_bytes: usize,
 }
 
 #[allow(
@@ -95,6 +95,7 @@ impl JsonFile {
             path: path.into(),
             optional: false,
             reload_on_change: true,
+            max_bytes: crate::DEFAULT_MAX_FILE_BYTES,
         }
     }
 
@@ -150,6 +151,16 @@ impl JsonFile {
         self
     }
 
+    /// Sets the size cap for the file read, in bytes.
+    ///
+    /// The default is [`crate::DEFAULT_MAX_FILE_BYTES`] (`16` MiB). A file larger than the cap
+    /// rejects the source instead of being read unbounded.
+    #[must_use]
+    pub const fn max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
     /// Returns the configured path.
     ///
     /// The path is not part of any error or of this type's [`fmt::Debug`].
@@ -161,7 +172,7 @@ impl JsonFile {
 
 impl Source for JsonFile {
     fn load(&self) -> Result<Value, SourceError> {
-        let Some(text) = read_text(&self.path, self.optional)? else {
+        let Some(text) = read_text(&self.path, self.optional, self.max_bytes)? else {
             return Ok(Value::Map(BTreeMap::new()));
         };
         let value = parse(&text)?;
@@ -421,7 +432,10 @@ impl<'de> Visitor<'de> for JsonVisitor<'_> {
             let value = map.next_value_seed(JsonSeed {
                 tokens: &mut *self.tokens,
             })?;
-            entries.insert(key, value);
+            // A repeated member name is ambiguous; reject rather than keep the later one.
+            if entries.insert(key, value).is_some() {
+                return Err(de::Error::custom("a duplicate member name"));
+            }
         }
         Ok(Value::Map(entries))
     }
@@ -532,8 +546,8 @@ mod tests {
     }
 
     #[test]
-    fn a_later_duplicate_member_wins() {
-        let document = map(r#"{"port": 8080, "port": 9090}"#);
-        assert_eq!(document["port"], Value::Integer(9090));
+    fn a_duplicate_member_is_rejected() {
+        let error = parse(r#"{"port": 8080, "port": 9090}"#).unwrap_err();
+        assert_eq!(error.kind(), SourceErrorKind::Invalid);
     }
 }

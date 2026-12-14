@@ -6,13 +6,14 @@ use std::{
     sync::Arc,
 };
 
+use serde::Deserialize as _;
 use serde::de::DeserializeOwned;
 
 use crate::{
-    de::{Cursor, DeError, Node},
+    de::{Cursor, DeError, Node, PathPart},
     error::{Error, SUPPORTED_DELIMITERS},
     source::{PendingSource, ResolvedSource, Source},
-    value::Value,
+    value::{MAX_DEPTH, Value},
 };
 
 #[cfg(any(feature = "args", feature = "environment", feature = "dotenv"))]
@@ -22,14 +23,46 @@ use crate::source::Deferred;
 /// root is not addressable by a path, so this is not observable through [`Config::origin`].
 const NO_ORIGIN: &str = "configuration";
 
-/// The provenance of every addressable node, keyed by its path components.
-pub(crate) type Origins = BTreeMap<Vec<String>, Arc<str>>;
+/// One node's provenance, with a child entry per map key below it.
+///
+/// The tree mirrors the merged value tree. Replacing a subtree replaces its provenance node in
+/// O(1) by dropping the old one, and lookups walk borrowed `&str` segments with no allocation.
+#[derive(PartialEq)]
+pub(crate) struct OriginNode {
+    source: Arc<str>,
+    children: BTreeMap<String, OriginNode>,
+}
+
+impl OriginNode {
+    /// A node for `value` and everything below it, owned by `source`.
+    fn from_tree(value: &Value, source: &Arc<str>) -> Self {
+        let mut children = BTreeMap::new();
+        if let Value::Map(map) = value {
+            for (key, child) in map {
+                children.insert(key.clone(), Self::from_tree(child, source));
+            }
+        }
+        Self {
+            source: Arc::clone(source),
+            children,
+        }
+    }
+
+    /// The node at `segments` below this one, or `None` when it is absent.
+    fn lookup(&self, segments: &[&str]) -> Option<&Self> {
+        let mut node = self;
+        for segment in segments {
+            node = node.children.get(*segment)?;
+        }
+        Some(node)
+    }
+}
 
 /// One immutable merged value tree with per-node source attribution.
 #[derive(PartialEq)]
 pub(crate) struct Snapshot {
     pub(crate) value: Value,
-    pub(crate) origin: Origins,
+    pub(crate) origin: OriginNode,
 }
 
 /// Builds one process-local configuration snapshot.
@@ -101,8 +134,8 @@ impl Builder {
     /// nested map is [`Error::is_missing`], not the literal key.
     ///
     /// A provider registered through `arguments`, `environment`, or `dotenv_file` takes the final
-    /// value as its default key separator, whatever order the registration and this method are
-    /// called in. A source registered through [`Builder::source`] keeps its own policy.
+    /// value as its default key separator, whatever order the registration and the delimiter were
+    /// given in. A source registered through [`Builder::source`] keeps its own policy.
     ///
     /// ```
     /// use neotales_config::{Builder, Value};
@@ -135,7 +168,8 @@ impl Builder {
     /// [`Error::is_root_not_map`].
     #[must_use]
     pub fn memory(self, name: impl Into<String>, value: Value) -> Self {
-        self.source(name, move || Ok(value.clone()))
+        let value = Arc::new(value);
+        self.source(name, move || Ok(value.as_ref().clone()))
     }
 
     /// Registers a process argument source. Requires the `args` feature.
@@ -305,7 +339,7 @@ impl Builder {
     pub fn build(self) -> Result<Config, Error> {
         let (sources, delimiter) = self.prepare()?;
         let roots = load_roots(&sources)?;
-        Ok(Config::root(
+        Ok(Config::from_snapshot(
             Arc::new(merge_roots(&sources, roots)),
             delimiter,
         ))
@@ -362,7 +396,9 @@ impl Builder {
 
 /// Loads every source in registration order, before any value is merged.
 ///
-/// A source that fails therefore cannot leave a partially merged tree to reason about.
+/// A source that fails therefore cannot leave a partially merged tree to reason about. Every root
+/// is checked for depth and finite floats in one iterative traversal, covering file parsers,
+/// custom [`Source`]s, and [`Builder::memory`] alike.
 pub(crate) fn load_roots(
     sources: &[ResolvedSource],
 ) -> Result<Vec<BTreeMap<String, Value>>, Error> {
@@ -371,15 +407,45 @@ pub(crate) fn load_roots(
         let value = source
             .load()
             .map_err(|error| Error::from_source(source.name.as_str(), error))?;
-        if !value.is_representable() {
-            return Err(Error::unrepresentable(source.name.as_str()));
-        }
-        let Value::Map(root) = value else {
+        // `Value` drops iteratively, so a map cannot be destructured by moving fields out; it is
+        // taken through `into_map` instead.
+        let root = if matches!(value, Value::Map(_)) {
+            value.into_map().expect("checked to be a map")
+        } else {
             return Err(Error::root_not_map(source.name.as_str()));
         };
+        if !within_model(&root) {
+            return Err(Error::unrepresentable(source.name.as_str()));
+        }
         roots.push(root);
     }
     Ok(roots)
+}
+
+/// Whether a root stays within the value model: nesting depth at most [`MAX_DEPTH`] and every
+/// float finite. The traversal is iterative, so a hostile tree cannot overflow the stack.
+fn within_model(root: &BTreeMap<String, Value>) -> bool {
+    let mut stack: Vec<(&Value, usize)> = root.values().map(|value| (value, 1)).collect();
+    while let Some((value, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        match value {
+            Value::Float(number) => {
+                if !number.is_finite() {
+                    return false;
+                }
+            }
+            Value::Array(items) => stack.extend(items.iter().map(|item| (item, depth + 1))),
+            Value::Map(map) => stack.extend(map.values().map(|item| (item, depth + 1))),
+            Value::Null
+            | Value::Bool(_)
+            | Value::Integer(_)
+            | Value::String(_)
+            | Value::DateTime(_) => {}
+        }
+    }
+    true
 }
 
 /// Merges already loaded roots into one snapshot, recording provenance.
@@ -389,7 +455,10 @@ pub(crate) fn merge_roots(
 ) -> Snapshot {
     let mut snapshot = Snapshot {
         value: Value::Map(BTreeMap::new()),
-        origin: BTreeMap::new(),
+        origin: OriginNode {
+            source: Arc::from(NO_ORIGIN),
+            children: BTreeMap::new(),
+        },
     };
     for (source, root) in sources.iter().zip(roots) {
         let name: Arc<str> = Arc::from(source.name.as_str());
@@ -440,66 +509,45 @@ fn merge_root(snapshot: &mut Snapshot, later: BTreeMap<String, Value>, source: &
     let Value::Map(base) = &mut snapshot.value else {
         return;
     };
-    merge_map(base, &mut snapshot.origin, later, source, &mut Vec::new());
+    merge_map(base, &mut snapshot.origin, later, source);
 }
 
-/// Merges map entries recursively. `path` is the path of `base` itself.
+/// Merges map entries recursively.
 fn merge_map(
     base: &mut BTreeMap<String, Value>,
-    origin: &mut Origins,
+    origin: &mut OriginNode,
     later: BTreeMap<String, Value>,
     source: &Arc<str>,
-    path: &mut Vec<String>,
 ) {
-    for (key, value) in later {
-        path.push(key.clone());
-        match (base.entry(key), value) {
-            (Entry::Occupied(mut entry), Value::Map(later_map)) => {
-                if let Value::Map(base_map) = entry.get_mut() {
-                    merge_map(base_map, origin, later_map, source, path);
+    for (key, later_value) in later {
+        match base.entry(key.clone()) {
+            Entry::Occupied(mut entry) => {
+                let base_is_map = matches!(entry.get(), Value::Map(_));
+                let later_is_map = matches!(later_value, Value::Map(_));
+                if base_is_map && later_is_map {
+                    let later_map = later_value
+                        .into_map()
+                        .expect("the value was checked to be a map");
+                    let Value::Map(base_map) = entry.get_mut() else {
+                        unreachable!("the entry was just checked to hold a map")
+                    };
+                    let child = origin.children.entry(key.clone()).or_insert_with(|| {
+                        OriginNode::from_tree(&Value::Map(BTreeMap::new()), source)
+                    });
+                    merge_map(base_map, child, later_map, source);
                 } else {
-                    forget_below(origin, path);
-                    let value = Value::Map(later_map);
-                    record_tree(&value, origin, source, path);
-                    entry.insert(value);
+                    origin
+                        .children
+                        .insert(key.clone(), OriginNode::from_tree(&later_value, source));
+                    entry.insert(later_value);
                 }
             }
-            (Entry::Occupied(mut entry), value) => {
-                forget_below(origin, path);
-                record_tree(&value, origin, source, path);
-                entry.insert(value);
+            Entry::Vacant(entry) => {
+                origin
+                    .children
+                    .insert(key.clone(), OriginNode::from_tree(&later_value, source));
+                entry.insert(later_value);
             }
-            (Entry::Vacant(entry), value) => {
-                record_tree(&value, origin, source, path);
-                entry.insert(value);
-            }
-        }
-        path.pop();
-    }
-}
-
-/// Drops attribution for every node below `path`, which a replacement made stale.
-fn forget_below(origin: &mut Origins, path: &[String]) {
-    let stale: Vec<Vec<String>> = origin
-        .keys()
-        .filter(|key| key.len() > path.len() && key.starts_with(path))
-        .cloned()
-        .collect();
-    for key in stale {
-        origin.remove(&key);
-    }
-}
-
-/// Records `source` for `value` and every node below it.
-fn record_tree(value: &Value, origin: &mut Origins, source: &Arc<str>, path: &mut Vec<String>) {
-    if !path.is_empty() {
-        origin.insert(path.clone(), Arc::clone(source));
-    }
-    if let Value::Map(map) = value {
-        for (key, child) in map {
-            path.push(key.clone());
-            record_tree(child, origin, source, path);
-            path.pop();
         }
     }
 }
@@ -514,6 +562,54 @@ fn join(cursor: &[String], delimiter: char) -> String {
         output.push_str(component);
     }
     output
+}
+
+/// Parses a path into borrowed segments, spilling to a `Vec` only past depth 8.
+///
+/// Validation happens here: an empty component fails before any lookup.
+pub(crate) enum Segments<'a> {
+    Inline { buf: [&'a str; 8], len: usize },
+    Spill(Vec<&'a str>),
+}
+
+impl Segments<'_> {
+    fn as_slice(&self) -> &[&str] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Spill(values) => values,
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        self.as_slice().iter().copied()
+    }
+}
+
+/// Splits `path` on `delimiter`, rejecting an empty path or an empty component.
+pub(crate) fn split_segments<'a>(path: &'a str, delimiter: char) -> Result<Segments<'a>, Error> {
+    let mut buf: [&'a str; 8] = ["", "", "", "", "", "", "", ""];
+    let mut len = 0_usize;
+    let mut spill: Option<Vec<&'a str>> = None;
+    for part in path.split(delimiter) {
+        if part.is_empty() {
+            return Err(Error::invalid_path(path));
+        }
+        if let Some(values) = &mut spill {
+            values.push(part);
+        } else if len < buf.len() {
+            buf[len] = part;
+            len += 1;
+        } else {
+            let mut values = Vec::with_capacity(len + 1);
+            values.extend_from_slice(&buf[..len]);
+            values.push(part);
+            spill = Some(values);
+        }
+    }
+    Ok(match spill {
+        Some(values) => Segments::Spill(values),
+        None => Segments::Inline { buf, len },
+    })
 }
 
 /// An immutable configuration snapshot, focused at a path.
@@ -542,7 +638,7 @@ impl fmt::Debug for Config {
 }
 
 impl Config {
-    pub(crate) fn root(snapshot: Arc<Snapshot>, delimiter: char) -> Self {
+    pub(crate) fn from_snapshot(snapshot: Arc<Snapshot>, delimiter: char) -> Self {
         Self {
             snapshot,
             cursor: Arc::from(Vec::new()),
@@ -552,24 +648,23 @@ impl Config {
 
     /// Focuses a child of this snapshot. A missing child is an error, not an empty document.
     ///
-    /// The result is a cursor over the same snapshot; no part of the tree is cloned.
+    /// The result is a cursor over the same snapshot; no part of the tree is cloned. Descent
+    /// starts at the focused node, not at the root.
     ///
     /// # Errors
     ///
     /// Returns [`Error::is_invalid_path`] when `path` is empty or has an empty component, and
     /// [`Error::is_missing`] when the path is absent.
     pub fn child(&self, path: &str) -> Result<Self, Error> {
-        self.validate_path(path)?;
-        let mut cursor: Vec<String> = self.cursor.to_vec();
-        cursor.extend(path.split(self.delimiter).map(str::to_owned));
-        if self
-            .snapshot
-            .value
-            .descend(cursor.iter().map(String::as_str))
-            .is_none()
-        {
-            return Err(Error::missing(join(&cursor, self.delimiter)));
+        let segments = split_segments(path, self.delimiter)?;
+        let found = self
+            .focused()
+            .and_then(|focused| focused.descend(segments.iter()));
+        if found.is_none() {
+            return Err(Error::missing(self.full_path(path)));
         }
+        let mut cursor: Vec<String> = self.cursor.to_vec();
+        cursor.extend(segments.iter().map(str::to_owned));
         Ok(Self {
             snapshot: Arc::clone(&self.snapshot),
             cursor: cursor.into(),
@@ -585,8 +680,8 @@ impl Config {
     ///
     /// Returns [`Error::is_invalid_path`] when `path` is empty or has an empty component.
     pub fn has(&self, path: &str) -> Result<bool, Error> {
-        self.validate_path(path)?;
-        Ok(self.resolve(path).is_some())
+        let segments = split_segments(path, self.delimiter)?;
+        Ok(self.resolve_segments(segments.as_slice()).is_some())
     }
 
     /// Deserializes a present value.
@@ -608,15 +703,32 @@ impl Config {
     /// contains it, and a failure inside an externally tagged enum payload is attributed through
     /// the variant key that holds the payload.
     pub fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, Error> {
-        self.validate_path(path)?;
-        let Some(value) = self.resolve(path) else {
+        let segments = split_segments(path, self.delimiter)?;
+        let Some(value) = self.resolve_segments(segments.as_slice()) else {
             return Err(Error::missing(self.full_path(path)));
         };
-        let mut components: Vec<String> = self.cursor.to_vec();
-        components.extend(path.split(self.delimiter).map(str::to_owned));
         let mut leaf = Vec::new();
         T::deserialize(Cursor::new(Node::Value(value), &mut leaf))
-            .map_err(|error| self.mismatch(&components, &error))
+            .map_err(|error| self.mismatch(&segments, &error))
+    }
+
+    /// Deserializes a present value, or returns `None` when the path is absent.
+    ///
+    /// An invalid path is still an error, and a present value of the wrong type is still an
+    /// error. A present [`Value::Null`] reads through `Option<T>` as `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::is_invalid_path`] when `path` is empty or has an empty component, and
+    /// [`Error::is_type_mismatch`] when the value is present and cannot be read as `T`.
+    pub fn get_optional<T: DeserializeOwned>(&self, path: &str) -> Result<Option<T>, Error> {
+        let segments = split_segments(path, self.delimiter)?;
+        let Some(value) = self.resolve_segments(segments.as_slice()) else {
+            return Ok(None);
+        };
+        let mut leaf = Vec::new();
+        Option::<T>::deserialize(Cursor::new(Node::Value(value), &mut leaf))
+            .map_err(|error| self.mismatch(&segments, &error))
     }
 
     /// Returns `default` only when the path is absent.
@@ -629,8 +741,8 @@ impl Config {
     /// Returns [`Error::is_invalid_path`] when `path` is empty or has an empty component, and
     /// [`Error::is_type_mismatch`] when the value is present and cannot be read as `T`.
     pub fn get_or<T: DeserializeOwned>(&self, path: &str, default: T) -> Result<T, Error> {
-        self.validate_path(path)?;
-        if self.resolve(path).is_some() {
+        let segments = split_segments(path, self.delimiter)?;
+        if self.resolve_segments(segments.as_slice()).is_some() {
             self.get(path)
         } else {
             Ok(default)
@@ -647,10 +759,9 @@ impl Config {
         let Some(value) = self.focused() else {
             return Err(Error::missing(join(&self.cursor, self.delimiter)));
         };
-        let components: Vec<String> = self.cursor.to_vec();
         let mut leaf = Vec::new();
         T::deserialize(Cursor::new(Node::Value(value), &mut leaf))
-            .map_err(|error| self.mismatch(&components, &error))
+            .map_err(|error| self.mismatch_focused(&error))
     }
 
     /// Returns the focused node without deserializing it.
@@ -660,6 +771,96 @@ impl Config {
     #[must_use]
     pub fn value(&self) -> Option<&Value> {
         self.focused()
+    }
+
+    /// Returns the keys of the focused node, when it is a map.
+    ///
+    /// Yields nothing when the focused node is not a map.
+    pub fn keys(&self) -> impl Iterator<Item = &str> + '_ {
+        Box::new(
+            self.focused()
+                .and_then(Value::as_map)
+                .map_or_else(Vec::new, |map| {
+                    map.keys().map(String::as_str).collect::<Vec<&str>>()
+                })
+                .into_iter(),
+        )
+    }
+
+    /// Returns the entries of the focused node, when it is a map.
+    ///
+    /// Yields nothing when the focused node is not a map.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Value)> + '_ {
+        Box::new(
+            self.focused()
+                .and_then(Value::as_map)
+                .map_or_else(Vec::new, |map| {
+                    map.iter()
+                        .map(|(key, value)| (key.as_str(), value))
+                        .collect::<Vec<(&str, &Value)>>()
+                })
+                .into_iter(),
+        )
+    }
+
+    /// The number of entries of the focused node.
+    ///
+    /// A map yields its entry count, an array its length, and any other focused node `0`.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self.focused() {
+            Some(Value::Map(map)) => map.len(),
+            Some(Value::Array(items)) => items.len(),
+            _ => 0,
+        }
+    }
+
+    /// Whether the focused node holds no entries.
+    ///
+    /// A map or array is empty when its count is zero; any other focused node is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The parent of the focused node, or `None` at the root.
+    #[must_use]
+    pub fn parent(&self) -> Option<Self> {
+        if self.cursor.is_empty() {
+            None
+        } else {
+            let cursor: Vec<String> = self.cursor[..self.cursor.len() - 1].to_vec();
+            Some(Self {
+                snapshot: Arc::clone(&self.snapshot),
+                cursor: cursor.into(),
+                delimiter: self.delimiter,
+            })
+        }
+    }
+
+    /// A cursor over the root of this snapshot.
+    #[must_use]
+    pub fn root(&self) -> Self {
+        Self {
+            snapshot: Arc::clone(&self.snapshot),
+            cursor: Arc::from(Vec::new()),
+            delimiter: self.delimiter,
+        }
+    }
+
+    /// Returns the provenance of the focused node itself.
+    ///
+    /// `None` at the root, which no source wrote.
+    #[must_use]
+    pub fn focused_origin(&self) -> Option<&str> {
+        if self.cursor.is_empty() {
+            return None;
+        }
+        let segments: Vec<&str> = self.cursor.iter().map(String::as_str).collect();
+        self.snapshot
+            .origin
+            .lookup(&segments)
+            .map(|node| node.source.as_ref())
     }
 
     /// Returns the source that introduced or last replaced the node at `path`.
@@ -676,28 +877,20 @@ impl Config {
     /// Returns [`Error::is_invalid_path`] when `path` is empty or has an empty component, and
     /// [`Error::is_missing`] when the path is absent.
     pub fn origin(&self, path: &str) -> Result<&str, Error> {
-        self.validate_path(path)?;
-        if self.resolve(path).is_none() {
+        let segments = split_segments(path, self.delimiter)?;
+        if self.resolve_segments(segments.as_slice()).is_none() {
             return Err(Error::missing(self.full_path(path)));
         }
-        Ok(self.origin_for(path).unwrap_or(NO_ORIGIN))
+        Ok(self.origin_for(segments.as_slice()).unwrap_or(NO_ORIGIN))
     }
 
-    /// Rejects an empty path or an empty component.
-    fn validate_path(&self, path: &str) -> Result<(), Error> {
-        if path.is_empty() || path.split(self.delimiter).any(str::is_empty) {
-            return Err(Error::invalid_path(path));
-        }
-        Ok(())
-    }
-
-    /// Resolves a path that [`Self::validate_path`] already accepted.
-    fn resolve(&self, path: &str) -> Option<&Value> {
+    /// Resolves already-parsed segments relative to this cursor.
+    fn resolve_segments(&self, segments: &[&str]) -> Option<&Value> {
         self.snapshot.value.descend(
             self.cursor
                 .iter()
                 .map(String::as_str)
-                .chain(path.split(self.delimiter)),
+                .chain(segments.iter().copied()),
         )
     }
 
@@ -707,43 +900,88 @@ impl Config {
             .descend(self.cursor.iter().map(String::as_str))
     }
 
-    /// Returns the source for a path that [`Self::validate_path`] already accepted.
-    fn origin_for(&self, path: &str) -> Option<&str> {
-        let mut components: Vec<String> = self.cursor.to_vec();
-        components.extend(path.split(self.delimiter).map(str::to_owned));
+    /// Returns the source for already-parsed segments.
+    fn origin_for(&self, segments: &[&str]) -> Option<&str> {
+        let mut cursor: Vec<&str> = self.cursor.iter().map(String::as_str).collect();
+        cursor.extend_from_slice(segments);
         self.snapshot
             .origin
-            .get(components.as_slice())
-            .map(|source| &**source)
+            .lookup(&cursor)
+            .map(|node| node.source.as_ref())
     }
 
-    /// Builds a type-mismatch error for the value at `components`.
-    ///
-    /// `error` names the leaf it failed on, relative to that value. Attribution goes to the source
-    /// that wrote the failing leaf when the tree records one, otherwise to the nearest recorded
-    /// ancestor. A leaf inside an array has no entry of its own, so the array's source, or the
-    /// nearest map above it, answers for it. Omitting attribution when nothing is recorded is
-    /// deliberate: a guess is worse than no name.
-    fn mismatch(&self, components: &[String], error: &DeError) -> Error {
-        let mut failing = components.to_vec();
-        if let Some(leaf) = error.leaf() {
-            failing.extend_from_slice(leaf);
-        }
+    /// Builds a type-mismatch error for the value at `segments`.
+    fn mismatch(&self, segments: &Segments<'_>, error: &DeError<'_>) -> Error {
         Error::type_mismatch(
-            join(components, self.delimiter),
-            self.origin_below(&failing),
+            self.error_path(segments),
+            self.origin_below_segments(segments, error.leaf()),
             error.expected(),
         )
     }
 
-    /// The source of the deepest node at or above `components` that has one.
-    fn origin_below(&self, components: &[String]) -> Option<&str> {
-        for length in (0..=components.len()).rev() {
-            if let Some(source) = self.snapshot.origin.get(&components[..length]) {
-                return Some(source);
+    /// Builds a type-mismatch error for the focused document.
+    fn mismatch_focused(&self, error: &DeError<'_>) -> Error {
+        let segments = Segments::Inline {
+            buf: ["", "", "", "", "", "", "", ""],
+            len: 0,
+        };
+        self.mismatch(&segments, error)
+    }
+
+    /// The display path of segments.
+    fn error_path(&self, segments: &Segments<'_>) -> String {
+        let mut output = join(&self.cursor, self.delimiter);
+        for segment in segments.iter() {
+            if !output.is_empty() {
+                output.push(self.delimiter);
+            }
+            output.push_str(segment);
+        }
+        output
+    }
+
+    /// The source of the deepest node at or above the failing path that has one.
+    fn origin_below_segments(
+        &self,
+        segments: &Segments<'_>,
+        leaf: Option<&[PathPart<'_>]>,
+    ) -> Option<&str> {
+        let mut node = &self.snapshot.origin;
+        let mut found: Option<&str> = None;
+        for component in self.cursor.iter().map(String::as_str) {
+            match node.children.get(component) {
+                Some(child) => {
+                    node = child;
+                    found = Some(&node.source);
+                }
+                None => return found,
             }
         }
-        None
+        for segment in segments.iter() {
+            match node.children.get(segment) {
+                Some(child) => {
+                    node = child;
+                    found = Some(&node.source);
+                }
+                None => return found,
+            }
+        }
+        if let Some(parts) = leaf {
+            for part in parts {
+                match part {
+                    PathPart::Key(key) => match node.children.get(*key) {
+                        Some(child) => {
+                            node = child;
+                            found = Some(&node.source);
+                        }
+                        None => return found,
+                    },
+                    // An array element has no provenance of its own; the array answers.
+                    PathPart::Index(_) => {}
+                }
+            }
+        }
+        found
     }
 
     /// The full path of `path` relative to this cursor, for an error.

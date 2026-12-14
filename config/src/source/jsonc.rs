@@ -11,7 +11,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use jsonc_parser::{JsonValue, ParseOptions, parse_to_value};
+use jsonc_parser::{
+    CollectOptions, ParseOptions,
+    ast::{Object as AstObject, ObjectPropName, Value as AstValue},
+    parse_to_ast,
+};
 
 use crate::{SourceError, Value};
 
@@ -25,9 +29,9 @@ use super::{Source, file::read_text};
 /// escape each reject the document. A byte-order mark is not part of the dialect.
 ///
 /// The file is read again on every [`Source::load`]; there is no watcher and no cached document.
-/// The document root must be an object. A later member with the same name replaces the earlier
-/// one, and the resulting map is sorted by name. An array root, a scalar root, and an empty
-/// document reject the source.
+/// The document root must be an object. A repeated member name rejects the source and the
+/// resulting map is sorted by name. An array root, a scalar root, and an empty document reject
+/// the source.
 ///
 /// By default the file is required and its path is watched. [`Self::optional`] and
 /// [`Self::reload_on_change`] change those two defaults independently: an optional source treats
@@ -69,6 +73,7 @@ pub struct JsoncFile {
     path: PathBuf,
     optional: bool,
     reload_on_change: bool,
+    max_bytes: usize,
 }
 
 #[allow(
@@ -97,6 +102,7 @@ impl JsoncFile {
             path: path.into(),
             optional: false,
             reload_on_change: true,
+            max_bytes: crate::DEFAULT_MAX_FILE_BYTES,
         }
     }
 
@@ -137,6 +143,16 @@ impl JsoncFile {
         self
     }
 
+    /// Sets the size cap for the file read, in bytes.
+    ///
+    /// The default is [`crate::DEFAULT_MAX_FILE_BYTES`] (`16` MiB). A file larger than the cap
+    /// rejects the source instead of being read unbounded.
+    #[must_use]
+    pub const fn max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
     /// Returns the configured path.
     ///
     /// The path is not part of any error or of this type's [`fmt::Debug`].
@@ -148,7 +164,7 @@ impl JsoncFile {
 
 impl Source for JsoncFile {
     fn load(&self) -> Result<Value, SourceError> {
-        let Some(text) = read_text(&self.path, self.optional)? else {
+        let Some(text) = read_text(&self.path, self.optional, self.max_bytes)? else {
             return Ok(Value::Map(BTreeMap::new()));
         };
         let value = parse(&text)?;
@@ -168,6 +184,9 @@ impl Source for JsoncFile {
 }
 
 /// Parses one JSONC document with only comments enabled beyond standard JSON.
+///
+/// The AST is converted rather than `parse_to_value`'s map, so a repeated member name still
+/// reaches this source and is rejected; a name-dropping map would silently keep the later value.
 fn parse(text: &str) -> Result<Value, SourceError> {
     let options = ParseOptions {
         allow_comments: true,
@@ -181,33 +200,42 @@ fn parse(text: &str) -> Result<Value, SourceError> {
         allow_non_finite_numbers: false,
         allow_extended_string_escapes: false,
     };
-    let value = parse_to_value(text, &options).map_err(|_| SourceError::invalid())?;
-    let value = value.ok_or_else(SourceError::invalid)?;
+    let collect = CollectOptions::default();
+    let result = parse_to_ast(text, &collect, &options).map_err(|_| SourceError::invalid())?;
+    let value = result.value.ok_or_else(SourceError::invalid)?;
     convert(value)
 }
 
-fn convert(value: JsonValue<'_>) -> Result<Value, SourceError> {
+fn convert(value: AstValue<'_>) -> Result<Value, SourceError> {
     Ok(match value {
-        JsonValue::Null => Value::Null,
-        JsonValue::Boolean(flag) => Value::Bool(flag),
-        JsonValue::Number(text) => number(text)?,
-        JsonValue::String(text) => Value::String(text.into_owned()),
-        JsonValue::Array(items) => {
-            let mut converted = Vec::new();
-            for item in items.take_inner() {
+        AstValue::NullKeyword(_) => Value::Null,
+        AstValue::BooleanLit(lit) => Value::Bool(lit.value),
+        AstValue::NumberLit(lit) => number(lit.value)?,
+        AstValue::StringLit(lit) => Value::String(lit.value.into_owned()),
+        AstValue::Array(array) => {
+            let mut converted = Vec::with_capacity(array.elements.len());
+            for item in array.elements {
                 converted.push(convert(item)?);
             }
             Value::Array(converted)
         }
-        JsonValue::Object(object) => {
-            let mut map = BTreeMap::new();
-            for (key, value) in object.take_inner() {
-                // A later duplicate member replaces the earlier one, in document order.
-                map.insert(key.into_owned(), convert(value)?);
-            }
-            Value::Map(map)
-        }
+        AstValue::Object(object) => convert_object(object)?,
     })
+}
+
+fn convert_object(object: AstObject<'_>) -> Result<Value, SourceError> {
+    let mut map = BTreeMap::new();
+    for property in object.properties {
+        let key = match property.name {
+            ObjectPropName::String(lit) => lit.value.into_owned(),
+            ObjectPropName::Word(lit) => lit.value.to_owned(),
+        };
+        // A repeated member name is ambiguous; reject rather than keep the later one.
+        if map.insert(key, convert(property.value)?).is_some() {
+            return Err(SourceError::invalid());
+        }
+    }
+    Ok(Value::Map(map))
 }
 
 /// Converts one JSONC number token exactly.
@@ -300,9 +328,9 @@ mod tests {
     }
 
     #[test]
-    fn a_later_duplicate_member_wins() {
-        let document = map(r#"{"port": 8080, "port": 9090}"#);
-        assert_eq!(document["port"], Value::Integer(9090));
+    fn a_duplicate_member_is_rejected() {
+        let error = parse(r#"{"port": 8080, "port": 9090}"#).unwrap_err();
+        assert_eq!(error.kind(), SourceErrorKind::Invalid);
     }
 
     #[test]

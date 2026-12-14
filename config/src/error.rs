@@ -7,6 +7,7 @@ use std::{error::Error as StdError, fmt};
 /// There is no message field. A source may return a value to the caller, but it cannot put that
 /// value, a connection string, or parser text on this error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
 pub enum SourceErrorKind {
     /// The source could not be read.
     Unavailable,
@@ -321,24 +322,48 @@ impl Error {
     }
 }
 
+/// Escapes text that may reach a log line: control characters and backquotes.
+///
+/// A path or source name may be caller-supplied, so its control characters are shown as
+/// \u{...} escapes and its backquotes are escaped. This stops a key from forging a log line
+/// or injecting ANSI escapes into output.
+pub(crate) fn escape(text: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    for character in text.chars() {
+        if character == '`' {
+            output.push('\\');
+            output.push('`');
+        } else if character.is_control() {
+            use std::fmt::Write as _;
+            let _ = write!(output, "\\u{{{:x}}}", character as u32);
+        } else {
+            output.push(character);
+        }
+    }
+    output
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
-            ErrorKind::Missing { path } => write!(output, "missing path `{path}`"),
+            ErrorKind::Missing { path } => {
+                write!(output, "missing path `{}`", escape(path))
+            }
             ErrorKind::TypeMismatch {
                 path,
                 source,
                 expected,
             } => {
-                write!(output, "type mismatch for `{path}`")?;
+                write!(output, "type mismatch for `{}`", escape(path))?;
                 if let Some(source) = source {
-                    write!(output, " from {source}")?;
+                    write!(output, " from {}", escape(source))?;
                 }
                 write!(output, ", expected {expected}")
             }
             ErrorKind::InvalidPath { path } => write!(
                 output,
-                "invalid path `{path}`: a path is one or more non-empty components"
+                "invalid path `{}`: a path is one or more non-empty components",
+                escape(path)
             ),
             ErrorKind::InvalidDelimiter => {
                 output.write_str("unsupported path delimiter: expected one of ")?;
@@ -351,29 +376,33 @@ impl fmt::Display for Error {
                 Ok(())
             }
             ErrorKind::DuplicateSource { name } => {
-                write!(output, "duplicate source name `{name}`")
+                write!(output, "duplicate source name `{}`", escape(name))
             }
             ErrorKind::EmptySourceName => output.write_str("source name must not be empty"),
             ErrorKind::Source { name, kind } => match kind {
-                SourceErrorKind::Unavailable => write!(output, "source `{name}` unavailable"),
+                SourceErrorKind::Unavailable => {
+                    write!(output, "source `{}` unavailable", escape(name))
+                }
                 SourceErrorKind::Invalid => {
-                    write!(output, "source `{name}` rejected the document")
+                    write!(output, "source `{}` rejected the document", escape(name))
                 }
                 SourceErrorKind::Unrepresentable => {
                     write!(
                         output,
-                        "source `{name}` has a value the model cannot represent"
+                        "source `{}` has a value the model cannot represent",
+                        escape(name)
                     )
                 }
             },
             ErrorKind::Unrepresentable { name } => {
                 write!(
                     output,
-                    "source `{name}` has a value the model cannot represent"
+                    "source `{}` has a value the model cannot represent",
+                    escape(name)
                 )
             }
             ErrorKind::RootNotMap { name } => {
-                write!(output, "source `{name}` root must be a map")
+                write!(output, "source `{}` root must be a map", escape(name))
             }
         }
     }

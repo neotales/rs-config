@@ -640,7 +640,7 @@ fn the_fixed_environment_supplies_lookups_but_not_configuration_keys() {
 }
 
 #[test]
-fn an_assigned_operand_is_stored_as_written() {
+fn an_assigned_operand_is_expanded_before_it_is_stored() {
     let file = Fixture::new(b"APP_FIRST=${ASSIGNED:=$HOME}\nAPP_LATER=$ASSIGNED\n");
     let config = Builder::new()
         .dotenv_file(
@@ -652,8 +652,8 @@ fn an_assigned_operand_is_stored_as_written() {
         .build()
         .expect("the dotenv source builds");
 
-    assert_eq!(config.get::<String>("FIRST").unwrap(), "$HOME");
-    assert_eq!(config.get::<String>("LATER").unwrap(), "$HOME");
+    assert_eq!(config.get::<String>("FIRST").unwrap(), "fixture/home");
+    assert_eq!(config.get::<String>("LATER").unwrap(), "fixture/home");
 }
 
 #[test]
@@ -771,7 +771,7 @@ fn a_nested_assign_writes_the_local_scope() {
 }
 
 #[test]
-fn an_outer_assign_with_a_nested_operand_stores_it_as_written() {
+fn an_outer_assign_with_a_nested_operand_expands_before_it_stores() {
     let file = Fixture::new(
         b"APP_FIRST=${STORE_OUTER:=${INNER:-inner-default}}\nAPP_SECOND=$STORE_OUTER\n",
     );
@@ -785,14 +785,8 @@ fn an_outer_assign_with_a_nested_operand_stores_it_as_written() {
         .build()
         .expect("the dotenv source builds");
 
-    assert_eq!(
-        config.get::<String>("FIRST").unwrap(),
-        "${INNER:-inner-default}"
-    );
-    assert_eq!(
-        config.get::<String>("SECOND").unwrap(),
-        "${INNER:-inner-default}"
-    );
+    assert_eq!(config.get::<String>("FIRST").unwrap(), "inner-value");
+    assert_eq!(config.get::<String>("SECOND").unwrap(), "inner-value");
 }
 
 #[test]

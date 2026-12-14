@@ -1,6 +1,6 @@
 //! Shared path and text handling for the file-format sources.
 
-use std::{io, path::Path};
+use std::{fs::File, io, io::Read as _, path::Path};
 
 #[cfg(any(
     feature = "dotenv",
@@ -9,7 +9,24 @@ use std::{io, path::Path};
     feature = "jsonc",
     feature = "toml",
     feature = "yaml",
-    feature = "ini"
+    feature = "ini",
+    feature = "reload"
+))]
+/// The default size cap for file provider reads, in bytes (`16` MiB).
+///
+/// A regular file larger than this is rejected instead of being read unbounded. Every file
+/// provider accepts a `max_bytes` override to change it.
+pub const DEFAULT_MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(any(
+    feature = "dotenv",
+    feature = "json",
+    feature = "json5",
+    feature = "jsonc",
+    feature = "toml",
+    feature = "yaml",
+    feature = "ini",
+    feature = "reload"
 ))]
 use crate::SourceError;
 
@@ -35,17 +52,12 @@ pub(crate) fn is_true_not_found(path: &Path, error: &io::Error) -> bool {
 /// Reads one file as bytes.
 ///
 /// `optional` controls exactly one case: an actual [`io::ErrorKind::NotFound`] from opening the
-/// path becomes `Ok(None)`. Every other failure is [`SourceError::unavailable`]: a path that is a
-/// directory, a permission error, a path with a non-directory component, an I/O error during the
-/// read, and a path that disappeared after it was opened. The decision is taken from the open and
-/// read result itself, never from a preceding existence check, so there is no window in which a
-/// file can appear or vanish between the check and the read.
+/// path becomes `Ok(None)`. Every other failure is [`SourceError::unavailable`].
 ///
-/// The reload fingerprint draws the same line, so an optional path that exists but cannot be read
-/// is never mistaken for an absent one: the poll attempts the load and reports the failure instead
-/// of assuming the file is unchanged.
-///
-/// [`SourceError::unavailable`] carries no path, no bytes, and no operating-system message.
+/// Only regular files are read: a FIFO, device, socket, or directory is rejected without
+/// opening it, so a hostile path cannot block the load. The opened descriptor is re-checked
+/// after opening, defeating a swap between the pre-open check and the open. The read is capped
+/// at `max_bytes`: a file larger than the cap is [`SourceError::invalid`], never truncated.
 #[cfg(any(
     feature = "dotenv",
     feature = "json",
@@ -55,23 +67,43 @@ pub(crate) fn is_true_not_found(path: &Path, error: &io::Error) -> bool {
     feature = "yaml",
     feature = "ini"
 ))]
-pub(crate) fn read_bytes(path: &Path, optional: bool) -> Result<Option<Vec<u8>>, SourceError> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if optional && is_true_not_found(path, &error) => Ok(None),
-        Err(_) => Err(SourceError::unavailable()),
+pub(crate) fn read_bytes(
+    path: &Path,
+    optional: bool,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, SourceError> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Err(error) if optional && is_true_not_found(path, &error) => return Ok(None),
+        _ => return Err(SourceError::unavailable()),
     }
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if optional && is_true_not_found(path, &error) => return Ok(None),
+        Err(_) => return Err(SourceError::unavailable()),
+    };
+    match file.metadata() {
+        Ok(meta) if meta.file_type().is_file() => {}
+        _ => return Err(SourceError::unavailable()),
+    }
+    let mut bytes = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    if file
+        .take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|_| SourceError::unavailable())?
+        > max_bytes
+    {
+        return Err(SourceError::invalid());
+    }
+    Ok(Some(bytes))
 }
 
 /// Reads one file as UTF-8 text.
 ///
-/// A file that is not UTF-8 is [`SourceError::invalid`]: the format sources never transcode, so a
-/// document is either valid UTF-8 or rejected. An absent optional file is `Ok(None)`; see
-/// [`read_bytes`].
-///
-/// The parser needs the whole document as one `&str`, so this intentionally holds the document
-/// once. It is not used for change detection: the reload fingerprint streams the same path in
-/// fixed chunks and never builds a whole-file buffer.
+/// A file that is not UTF-8 is [`SourceError::invalid`]. A single leading UTF-8 byte-order mark
+/// (`\u{FEFF}`) is stripped uniformly across all text formats. An absent optional file is
+/// `Ok(None)`; see [`read_bytes`].
 #[cfg(any(
     feature = "json",
     feature = "json5",
@@ -80,11 +112,18 @@ pub(crate) fn read_bytes(path: &Path, optional: bool) -> Result<Option<Vec<u8>>,
     feature = "yaml",
     feature = "ini"
 ))]
-pub(crate) fn read_text(path: &Path, optional: bool) -> Result<Option<String>, SourceError> {
-    match read_bytes(path, optional)? {
-        Some(bytes) => String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|_| SourceError::invalid()),
+pub(crate) fn read_text(
+    path: &Path,
+    optional: bool,
+    max_bytes: usize,
+) -> Result<Option<String>, SourceError> {
+    match read_bytes(path, optional, max_bytes)? {
+        Some(bytes) => {
+            let text = String::from_utf8(bytes).map_err(|_| SourceError::invalid())?;
+            Ok(Some(
+                text.strip_prefix('\u{FEFF}').unwrap_or(&text).to_owned(),
+            ))
+        }
         None => Ok(None),
     }
 }

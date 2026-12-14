@@ -7,6 +7,12 @@ use serde::{
     de::{self, Deserializer, Visitor},
 };
 
+/// The greatest nesting depth a merged tree may have.
+///
+/// A source tree deeper than this is rejected at build, so no later recursion over it can
+/// overflow the stack.
+pub const MAX_DEPTH: usize = 128;
+
 /// A format-neutral configuration value.
 ///
 /// Maps use [`BTreeMap`], so iteration order is deterministic and does not depend on the order a
@@ -16,7 +22,11 @@ use serde::{
 ///
 /// [`std::fmt::Debug`] prints the contents, because a value tree is diagnostic data. Do not log a
 /// [`Value`] that holds a secret. [`crate::Config`]'s `Debug` never prints values.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Cloning is an explicit worklist traversal, so cloning a deeply nested tree does not overflow
+/// the stack. Dropping is iterative for the same reason; see the [`Drop`] impl below.
+#[derive(Debug, PartialEq)]
+#[non_exhaustive]
 pub enum Value {
     /// Absence of a value.
     Null,
@@ -93,6 +103,75 @@ impl Value {
         }
     }
 
+    /// Returns this value as a string, when it is one.
+    #[must_use]
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns this value as a boolean, when it is one.
+    #[must_use]
+    pub const fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(flag) => Some(*flag),
+            _ => None,
+        }
+    }
+
+    /// Returns this value as a wide integer, when it is one.
+    #[must_use]
+    pub const fn as_i128(&self) -> Option<i128> {
+        match self {
+            Self::Integer(number) => Some(*number),
+            _ => None,
+        }
+    }
+
+    /// Returns this value as a 64-bit integer, when it holds one.
+    #[must_use]
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Self::Integer(number) => i64::try_from(*number).ok(),
+            _ => None,
+        }
+    }
+
+    /// Returns this value as a 64-bit unsigned integer, when it holds one.
+    #[must_use]
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Self::Integer(number) => u64::try_from(*number).ok(),
+            _ => None,
+        }
+    }
+
+    /// Returns this value as a float, when it is one.
+    #[must_use]
+    pub const fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Float(number) => Some(*number),
+            _ => None,
+        }
+    }
+
+    /// Returns this value as a date-time, when it is one.
+    #[must_use]
+    pub const fn as_datetime(&self) -> Option<&DateTime> {
+        match self {
+            Self::DateTime(date_time) => Some(date_time),
+            _ => None,
+        }
+    }
+
+    /// Whether this value is null.
+    #[must_use]
+    pub const fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
     /// Returns this value's type without formatting its contents.
     #[must_use]
     pub const fn type_name(&self) -> &'static str {
@@ -105,6 +184,29 @@ impl Value {
             Self::DateTime(_) => "datetime",
             Self::Array(_) => "array",
             Self::Map(_) => "map",
+        }
+    }
+
+    /// Takes this value as a map, leaving null behind.
+    ///
+    /// `Value` drops iteratively, so a map cannot be moved out of it by destructuring; this takes
+    /// the map through a mutable reference instead. `None` means this was not a map.
+    #[must_use]
+    pub(crate) fn into_map(self) -> Option<BTreeMap<String, Self>> {
+        let mut this = self;
+        match &mut this {
+            Self::Map(map) => Some(std::mem::take(map)),
+            _ => None,
+        }
+    }
+
+    /// Takes this value as an array, leaving null behind. See [`Self::into_map`].
+    #[must_use]
+    pub(crate) fn into_array(self) -> Option<Vec<Self>> {
+        let mut this = self;
+        match &mut this {
+            Self::Array(items) => Some(std::mem::take(items)),
+            _ => None,
         }
     }
 
@@ -121,20 +223,6 @@ impl Value {
             }
         }
         Some(current)
-    }
-
-    /// Whether every number in this tree can be represented without silent loss.
-    ///
-    /// A non-finite float cannot, and is the only rejected case today.
-    pub(crate) fn is_representable(&self) -> bool {
-        match self {
-            Self::Float(number) => number.is_finite(),
-            Self::Array(items) => items.iter().all(Self::is_representable),
-            Self::Map(map) => map.values().all(Self::is_representable),
-            Self::Null | Self::Bool(_) | Self::Integer(_) | Self::String(_) | Self::DateTime(_) => {
-                true
-            }
-        }
     }
 }
 
@@ -329,6 +417,18 @@ impl From<&str> for Value {
     }
 }
 
+impl From<usize> for Value {
+    fn from(value: usize) -> Self {
+        Self::Integer(i128::try_from(value).expect("usize fits in i128"))
+    }
+}
+
+impl From<isize> for Value {
+    fn from(value: isize) -> Self {
+        Self::Integer(i128::try_from(value).expect("isize fits in i128"))
+    }
+}
+
 impl From<Vec<Self>> for Value {
     fn from(value: Vec<Self>) -> Self {
         Self::Array(value)
@@ -338,5 +438,99 @@ impl From<Vec<Self>> for Value {
 impl From<BTreeMap<String, Self>> for Value {
     fn from(value: BTreeMap<String, Self>) -> Self {
         Self::Map(value)
+    }
+}
+
+/// Iterative clone so a deeply nested tree cannot overflow the stack.
+///
+/// The derived clone recurses through maps and arrays; a caller-constructed tree nested past the
+/// stack depth would abort instead of cloning. This worklist clones each node after its children
+/// and assembles containers from the cloned results.
+impl Clone for Value {
+    fn clone(&self) -> Self {
+        enum Work<'a> {
+            Enter(&'a Value),
+            Array(usize),
+            Map(Vec<String>),
+        }
+        let mut work: Vec<Work<'_>> = vec![Work::Enter(self)];
+        let mut done: Vec<Value> = Vec::new();
+        while let Some(item) = work.pop() {
+            match item {
+                Work::Enter(value) => match value {
+                    Self::Null => done.push(Self::Null),
+                    Self::Bool(flag) => done.push(Self::Bool(*flag)),
+                    Self::Integer(number) => done.push(Self::Integer(*number)),
+                    Self::Float(number) => done.push(Self::Float(*number)),
+                    Self::String(text) => done.push(Self::String(text.clone())),
+                    Self::DateTime(date_time) => done.push(Self::DateTime(date_time.clone())),
+                    Self::Array(items) => {
+                        work.push(Work::Array(items.len()));
+                        for child in items.iter().rev() {
+                            work.push(Work::Enter(child));
+                        }
+                    }
+                    Self::Map(map) => {
+                        let keys: Vec<String> = map.keys().cloned().collect();
+                        work.push(Work::Map(keys));
+                        for child in map.values().rev() {
+                            work.push(Work::Enter(child));
+                        }
+                    }
+                },
+                Work::Array(len) => {
+                    let mut items = Vec::with_capacity(len);
+                    for _ in 0..len {
+                        items.push(done.pop().expect("every child was cloned"));
+                    }
+                    items.reverse();
+                    done.push(Self::Array(items));
+                }
+                Work::Map(keys) => {
+                    let mut entries = BTreeMap::new();
+                    for key in keys.iter().rev() {
+                        entries.insert(key.clone(), done.pop().expect("every child was cloned"));
+                    }
+                    done.push(Self::Map(entries));
+                }
+            }
+        }
+        done.pop().expect("the root was cloned")
+    }
+}
+
+/// Iterative drop so a deeply nested tree cannot overflow the stack.
+///
+/// The default drop recurses through maps and arrays; a caller-constructed tree nested past the
+/// stack depth would abort instead of dropping. Each child is moved onto an explicit work stack
+/// and dropped one at a time.
+impl Drop for Value {
+    fn drop(&mut self) {
+        // Anything that is not a non-empty container has nothing to descend into: its contents
+        // drop naturally. The early return also makes an emptied husk (null, or an empty
+        // container) terminate instead of re-entering here forever.
+        match self {
+            Self::Null
+            | Self::Bool(_)
+            | Self::Integer(_)
+            | Self::Float(_)
+            | Self::String(_)
+            | Self::DateTime(_) => return,
+            Self::Map(map) if map.is_empty() => return,
+            Self::Array(items) if items.is_empty() => return,
+            _ => {}
+        }
+        let mut stack: Vec<Value> = Vec::new();
+        let mut current = std::mem::replace(self, Self::Null);
+        stack.push(std::mem::replace(&mut current, Self::Null));
+        while let Some(value) = stack.pop() {
+            if matches!(value, Self::Map(_)) {
+                stack.extend(value.into_map().expect("checked").into_values());
+            } else if matches!(value, Self::Array(_)) {
+                stack.extend(value.into_array().expect("checked"));
+            }
+            // The popped value is an emptied husk or a leaf; dropping it re-enters `drop`, which
+            // returns immediately for either. Leaf payloads still drop in that call.
+        }
     }
 }

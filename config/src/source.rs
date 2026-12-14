@@ -97,6 +97,11 @@ impl Deferred {
 /// registration order, for one snapshot. A `Reload` holder built from the same builder loads
 /// every source again on each refresh; the core [`crate::Config`] never does.
 ///
+/// `Source::load` must not re-enter `Reload::refresh` (or `refresh_if_changed`) on the same
+/// holder: the refresh lock is held while sources load, so a re-entrant call would deadlock or
+/// panic on poisoning. A source that needs the current snapshot must read it through another
+/// path, never by refreshing its own holder.
+///
 /// A source reports failure with a [`SourceError`], which carries a kind and no message. It must
 /// never put a value, a connection string, or parser text on that error.
 ///

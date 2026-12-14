@@ -89,7 +89,7 @@ fn an_identical_reload_is_unchanged_and_notifies_nobody() {
         .source("counter", counter_source(&counter))
         .build_reloadable()
         .expect("the fixture builds");
-    let subscription = reload.subscribe();
+    let mut subscription = reload.subscribe();
 
     assert_eq!(reload.refresh(), RefreshOutcome::Unchanged);
     assert_eq!(reload.generation(), 0);
@@ -121,8 +121,8 @@ fn subscribers_are_independent_and_coalesce_to_the_newest_snapshot() {
         .source("counter", counter_source(&counter))
         .build_reloadable()
         .expect("the fixture builds");
-    let first = reload.subscribe();
-    let second = reload.subscribe();
+    let mut first = reload.subscribe();
+    let mut second = reload.subscribe();
 
     counter.store(1, Ordering::SeqCst);
     assert!(reload.refresh().is_reloaded());
@@ -188,7 +188,7 @@ fn a_dropped_holder_disconnects_its_subscribers() {
         .memory("defaults", value(1))
         .build_reloadable()
         .expect("the fixture builds");
-    let subscription = reload.subscribe();
+    let mut subscription = reload.subscribe();
     drop(reload);
     assert_eq!(
         subscription.try_recv().unwrap_err(),
@@ -304,7 +304,7 @@ fn the_watcher_detects_a_tail_change_in_a_large_file() {
         .source("tail", TailSource { path: path.clone() })
         .build_reloadable()
         .expect("the fixture builds");
-    let subscription = reload.subscribe();
+    let mut subscription = reload.subscribe();
     let watcher = reload
         .start_watching(Duration::from_millis(10))
         .expect("a file source is watchable");
@@ -651,7 +651,7 @@ mod toml_file {
     fn the_explicit_watcher_publishes_a_replaced_file_and_stops() {
         let (directory, path) = fixture("[http]\nport = 8080\n");
         let reload = reload(&path);
-        let subscription = reload.subscribe();
+        let mut subscription = reload.subscribe();
         let watcher = reload
             .start_watching(Duration::from_millis(10))
             .expect("a file source is watchable");
