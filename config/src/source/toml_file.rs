@@ -297,11 +297,50 @@ impl<'de> Visitor<'de> for TomlVisitor<'_> {
         let Some(first) = map.next_key::<String>()? else {
             return Ok(Value::Map(BTreeMap::new()));
         };
-        if first == DATETIME_FIELD {
-            let text = map.next_value::<String>()?;
-            return Ok(Value::DateTime(DateTime::new(text)));
-        }
         let mut entries = BTreeMap::new();
+        if first == DATETIME_FIELD {
+            // A real date-time is the sole entry. Peek for a second key before
+            // committing to `Value::DateTime`: a literal table that happens to
+            // contain a quoted `"$__toml_private_datetime"` key alongside others
+            // must not drop those entries. `Value` has no `Deserialize` impl,
+            // so the equivalent second-entry check is a `next_key` peek after
+            // reading the first value with the seed.
+            let candidate = map.next_value_seed(TomlSeed {
+                unrepresentable: &mut *self.unrepresentable,
+            })?;
+            let Some(second) = map.next_key::<String>()? else {
+                // Sole entry: a string is a real date-time; anything else is a
+                // literal one-entry map under the private name.
+                if let Value::String(text) = &candidate {
+                    // Clone: a `Value` with a `Drop` impl cannot be moved out of.
+                    return Ok(Value::DateTime(DateTime::new(text.clone())));
+                }
+                entries.insert(first, candidate);
+                return Ok(Value::Map(entries));
+            };
+            // A second entry exists: treat this as a normal map. Insert the
+            // private-name entry and the second entry, then keep looping so
+            // remaining entries are never silently dropped.
+            entries.insert(first, candidate);
+            let second_value = map.next_value_seed(TomlSeed {
+                unrepresentable: &mut *self.unrepresentable,
+            })?;
+            if entries.insert(second, second_value).is_some() {
+                return Err(de::Error::custom("a duplicate key"));
+            }
+            let mut key = map.next_key::<String>()?;
+            while key.is_some() {
+                let name = key.take().unwrap_or_default();
+                let value = map.next_value_seed(TomlSeed {
+                    unrepresentable: &mut *self.unrepresentable,
+                })?;
+                if entries.insert(name, value).is_some() {
+                    return Err(de::Error::custom("a duplicate key"));
+                }
+                key = map.next_key::<String>()?;
+            }
+            return Ok(Value::Map(entries));
+        }
         let mut key = Some(first);
         while key.is_some() {
             let name = key.take().unwrap_or_default();

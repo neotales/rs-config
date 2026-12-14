@@ -47,10 +47,11 @@ tree.
 #### Performance
 
 - Provenance lives in an `OriginNode` tree that mirrors the merged maps. Reads (`get`,
-  `get_optional`, `has`, `origin`) use a zero-allocation borrowed-segment path, `keys` and
-  `Environment::from_pairs` avoid extra sorts, TOML streams through `toml::Deserializer`, and INI
-  holds the current section by mutable reference. A new `hot-path` Criterion group measures `get`,
-  `origin`, `child`, and `focused_get`.
+  `get_optional`, `get_or`, `has`) use a borrowed-segment path with zero allocation up to depth
+  8, and `origin` uses a borrowed-segment lookup. `keys` and `Environment::from_pairs` avoid
+  extra sorts, TOML streams through `toml::Deserializer`, and INI holds the current section by
+  mutable reference. A new `hot-path` Criterion group measures `get`, `origin`, `child`, and
+  `focused_get`.
 
 ### `neotales-config-keepass`
 

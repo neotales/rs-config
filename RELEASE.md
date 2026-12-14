@@ -101,7 +101,7 @@ enforcement controls.
 ## Historical first publish (`0.0.0-alpha.0`)
 
 crates.io trusted publishing cannot create a brand-new crate. Both crates were bootstrapped at
-`0.0.0-alpha.0` through `/home/dev/work/rs/publish.sh <dir>` (`config` first, then
+`0.0.0-alpha.0` through `../publish.sh <dir>` (`config` first, then
 `keepass`) and configured with Trusted Publishing Only mode on crates.io (owner `neotales`,
 repository `rs-config`, workflow `release.yml`, empty environment). Do not run `publish.sh` for
 these crates again; all releases from `0.1.0` onward publish from annotated `v*` tags.

@@ -136,6 +136,81 @@ fn a_deeply_nested_tree_drops_without_overflowing_the_stack() {
     drop(tree);
 }
 
+#[test]
+fn deeply_nested_values_compare_without_overflowing_the_stack() {
+    let depth = 20_000_usize;
+    let mut left = Value::from(1_i64);
+    for _ in 0..depth {
+        left = Value::map([("a", left)]);
+    }
+    let mut right = Value::from(1_i64);
+    for _ in 0..depth {
+        right = Value::map([("a", right)]);
+    }
+    assert_eq!(left, right);
+    let mut different = Value::from(2_i64);
+    for _ in 0..depth {
+        different = Value::map([("a", different)]);
+    }
+    assert_ne!(left, different);
+    // Exact IEEE equality for floats: NaN is unequal, -0.0 equals 0.0.
+    assert_ne!(Value::Float(f64::NAN), Value::Float(f64::NAN));
+    assert_eq!(Value::Float(-0.0), Value::Float(0.0));
+}
+
+#[cfg(feature = "jsonc")]
+#[test]
+fn jsonc_nesting_past_the_depth_bound_is_rejected_without_aborting() {
+    let depth = 8_000_usize;
+    let mut document = String::new();
+    for _ in 0..depth {
+        document.push_str("{\"a\":");
+    }
+    document.push('1');
+    for _ in 0..depth {
+        document.push('}');
+    }
+    let path = temp_file(document.as_bytes());
+    let error = neotales_config::JsoncFile::new(path.path())
+        .load()
+        .expect_err("nesting past MAX_DEPTH is rejected");
+    assert_eq!(error.kind(), SourceErrorKind::Invalid);
+}
+
+#[cfg(feature = "toml")]
+#[test]
+fn toml_real_datetimes_and_quoted_private_datetime_tables_are_distinguished() {
+    // A real TOML date remains a date-time.
+    let file = temp_file(b"when = 1979-05-27\nday = 1979-05-27T07:32:00Z\n");
+    let value = neotales_config::TomlFile::new(file.path())
+        .load()
+        .expect("real datetimes load");
+    let map = value.as_map().expect("the document is a table");
+    assert_eq!(
+        map["when"].as_datetime().expect("a date").as_str(),
+        "1979-05-27"
+    );
+    assert_eq!(
+        map["day"]
+            .as_datetime()
+            .expect("an offset date-time")
+            .as_str(),
+        "1979-05-27T07:32:00Z"
+    );
+    // A literal table that quotes the private field name is a normal map, with
+    // every entry kept.
+    let file =
+        temp_file(b"\"$__toml_private_datetime\" = \"1979-05-27\"\nother = 1\nthird = \"x\"\n");
+    let value = neotales_config::TomlFile::new(file.path())
+        .load()
+        .expect("a literal table loads");
+    let map = value.as_map().expect("the document is a table");
+    assert_eq!(map.len(), 3);
+    assert_eq!(map["$__toml_private_datetime"], Value::from("1979-05-27"));
+    assert_eq!(map["other"], Value::Integer(1));
+    assert_eq!(map["third"], Value::from("x"));
+}
+
 #[cfg(feature = "dotenv")]
 #[test]
 fn a_doubling_expansion_bomb_is_rejected_by_the_aggregate_cap() {

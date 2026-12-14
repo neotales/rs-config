@@ -32,9 +32,11 @@
 //!
 //! - Detection latency is up to the polling interval, plus the time the refresh itself takes.
 //! - Each poll fingerprints every watched file by streaming it in fixed-size chunks. Memory is
-//!   bounded by a single fixed-size chunk, not by the file size. Disk I/O is **not** bounded: the
-//!   whole file is still read on every poll, so cost follows the total watched size, not the size
-//!   of a change. A large file watched at a short interval is expensive. The fingerprint imposes no
+//!   bounded by a single fixed-size chunk, not by the file size. `Fingerprint::of` reads only
+//!   regular files capped at `DEFAULT_MAX_FILE_BYTES` (16 MiB) in fixed 16 KiB chunks, so disk
+//!   I/O per poll is bounded by that cap rather than by the size of a change. A non-regular file
+//!   or an oversized file is treated as unreadable without reading past the cap. A large file
+//!   watched at a short interval is still expensive, up to the cap. That cap is independent of a
 //!   parser's or provider's read limit; those apply when a source loads.
 //! - Only the paths a source reports are observed. The observed list is the union of what every
 //!   registered source reports, so two sources may name the same path and it is polled once. A
@@ -43,8 +45,8 @@
 //!   remove one source's contribution to that list. A source whose contents also depend on
 //!   something else, such as a credential store, cannot report a change in that input, so a change
 //!   there starts no poll of its own; call [`Reload::refresh`] after changing it. A poll that
-//!   performs a load for another reason — a change in another watched path, a watched path that
-//!   cannot be fingerprinted, or a pending failure being retried — still loads every source, so it
+//!   performs a load for another reason, a change in another watched path, a watched path that
+//!   cannot be fingerprinted, or a pending failure being retried, still loads every source, so it
 //!   can pick that change up as well.
 //! - An absent path, an unreadable path, and a readable file are distinct observations. Only an
 //!   actual [`std::io::ErrorKind::NotFound`] counts as absent, which is the one case an optional

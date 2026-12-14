@@ -56,7 +56,7 @@ gnuplot. It does not appear in the normal dependency graph:
 
 ```console
 $ cargo tree -p neotales-config --no-default-features -e normal
-neotales-config v0.1.0 (/home/dev/work/trees/config-0.1.0-docs/config)
+neotales-config v0.1.0 (<repo>/config)
 └── serde v1.0.230
     └── serde_core v1.0.230
 ```

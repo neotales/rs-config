@@ -24,8 +24,9 @@ pub const MAX_DEPTH: usize = 128;
 /// [`Value`] that holds a secret. [`crate::Config`]'s `Debug` never prints values.
 ///
 /// Cloning is an explicit worklist traversal, so cloning a deeply nested tree does not overflow
-/// the stack. Dropping is iterative for the same reason; see the [`Drop`] impl below.
-#[derive(Debug, PartialEq)]
+/// the stack. Dropping is iterative for the same reason; see the [`Drop`] impl below. Equality
+/// is an explicit worklist traversal for the same reason; see the [`PartialEq`] impl below.
+#[derive(Debug)]
 #[non_exhaustive]
 pub enum Value {
     /// Absence of a value.
@@ -496,6 +497,49 @@ impl Clone for Value {
             }
         }
         done.pop().expect("the root was cloned")
+    }
+}
+
+/// Iterative equality so a deeply nested tree cannot overflow the stack.
+///
+/// The derived equality recurses through maps and arrays; a caller-constructed tree nested past
+/// the stack depth would abort instead of comparing. This worklist compares pairs of nodes,
+/// short-circuiting on a mismatched variant, length, or key. Floats compare with `==`, so exact
+/// IEEE equality holds: `NaN` is unequal to itself and `-0.0` equals `0.0`.
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        let mut work: Vec<(&Self, &Self)> = vec![(self, other)];
+        while let Some((left, right)) = work.pop() {
+            match (left, right) {
+                (Self::Null, Self::Null) => {}
+                (Self::Bool(a), Self::Bool(b)) if a == b => {}
+                (Self::Integer(a), Self::Integer(b)) if a == b => {}
+                (Self::Float(a), Self::Float(b)) if a == b => {}
+                (Self::String(a), Self::String(b)) if a == b => {}
+                (Self::DateTime(a), Self::DateTime(b)) if a == b => {}
+                (Self::Array(a), Self::Array(b)) => {
+                    if a.len() != b.len() {
+                        return false;
+                    }
+                    for pair in a.iter().zip(b.iter()) {
+                        work.push(pair);
+                    }
+                }
+                (Self::Map(a), Self::Map(b)) => {
+                    if a.len() != b.len() {
+                        return false;
+                    }
+                    for ((key_a, value_a), (key_b, value_b)) in a.iter().zip(b.iter()) {
+                        if key_a != key_b {
+                            return false;
+                        }
+                        work.push((value_a, value_b));
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
     }
 }
 
