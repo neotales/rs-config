@@ -18,12 +18,18 @@ under `crates/`.
 | `neotales-config` | `config/` | [config/README.md](config/README.md) |
 | `neotales-config-keepass` | `keepass/` | [keepass/README.md](keepass/README.md) |
 
+Each crate README lives in its own member directory and holds the install lines, samples, and
+licence for that crate. This file is only the workspace index.
+
 A member exists only when it ships, so there are no placeholder crates. Planned remote and cloud
 configuration store crates are tracked in [TODO.md](TODO.md). The shared toolchain, formatting,
 lint, audit, and release configuration live at the root and apply to every member.
+
+Version history for both crates lives in [CHANGELOG.md](CHANGELOG.md).
 
 ## Licence
 
 [MIT](LICENSE.md)
 
-The core crate contracts are documented in [config/docs/contracts.md](config/docs/contracts.md).
+The core crate contracts are documented in
+[config/docs/contracts.md](https://github.com/neotales/rs-config/blob/dev/config/docs/contracts.md).

@@ -1,6 +1,6 @@
 # Contracts
 
-This page states the behavior `neotales-config` 0.0.0-alpha.0 promises. The core is in-memory and
+This page states the behavior `neotales-config` 0.1.0 promises. The core is in-memory and
 caller-supplied sources. Process arguments, the process environment, a dotenv file, and six file
 formats are explicit, feature-gated providers. The optional `reload` feature adds a cloneable
 snapshot holder, manual refresh, change subscriptions, and an explicit polling watcher. Vault
@@ -9,7 +9,7 @@ which depends on the core and is released at the same version.
 
 ## Sources
 
-- A source returns a [`Value`](../src/value.rs) whose root is a `Value::Map`. A caller-supplied
+- A source returns a [`Value`](https://github.com/neotales/rs-config/blob/dev/config/src/value.rs) whose root is a `Value::Map`. A caller-supplied
   source that returns any other root fails `Builder::build` with `Error::is_root_not_map`. A
   format provider rejects a document whose root is not a map as `SourceError::Invalid`.
 - A source is loaded once per `Builder::build`, in registration order. `Config` never calls a
@@ -29,7 +29,13 @@ which depends on the core and is released at the same version.
   `Error::is_duplicate_source`; an empty name fails with `Error::is_empty_source_name`. Both are
   checked before any source is loaded.
 - A published tree contains only finite floats. A non-finite float fails with
-  `Error::is_unrepresentable`.
+  `Error::is_unrepresentable`. The same check also caps nesting depth at `MAX_DEPTH = 128`.
+  The builder enforces both in one iterative traversal in `load_roots`, so the check covers every
+  file parser, every custom `Source`, and `Builder::memory` alike. A tree deeper than the cap
+  fails with `Error::is_unrepresentable` before any merge runs.
+- `Value` clones and drops iteratively. Cloning a tree deeper than the cap never overflows the
+  stack, and dropping such a tree never aborts. The builder receives the clone and rejects it
+  through the same depth check.
 
 ## Providers
 
@@ -39,7 +45,7 @@ Each provider is opt-in and is a normal `Source`:
 | --- | --- | --- |
 | `args` | `Arguments` | none |
 | `environment` | `Environment` | none |
-| `dotenv` | `DotenvFile` | `neotales-dotenv`, `neotales-env` |
+| `dotenv` | `DotenvFile` | `neotales-dotenv` 0.1.0, `neotales-env` 0.1.0 |
 | `json` | `JsonFile` | `serde_json` |
 | `json5` | `Json5File` | `json5` |
 | `jsonc` | `JsoncFile` | `jsonc-parser` |
@@ -95,7 +101,9 @@ Accepted tokens are exactly:
 Every other token is invalid: a positional, a short switch, a bare `-`, the empty token, `--`, an
 empty key, an empty path component, and a non-Unicode token. There is no `--` terminator and no
 separate value token. `Arguments::from_process` skips the program path; `Arguments::new` takes the
-arguments only. Neither mutates the process environment or argv.
+arguments only. `Arguments::from_strs` takes string-like items and converts each one into an
+`OsString`, for callers that hold `String` values rather than raw tokens. None of the three mutates
+the process environment or argv.
 
 ### Process environment
 
@@ -106,8 +114,10 @@ automatic uppercase or lowercase.
 
 ### Dotenv
 
-`DotenvFile` reads one caller-supplied path once per load, at build, with `neotales-dotenv`.
-`export`, unquoted, single-quoted, double-quoted, and backtick values are accepted. A line whose
+`DotenvFile` reads one caller-supplied path once per load, at build, with `neotales-dotenv` 0.1.0.
+The read is a bounded regular-file read with the same `DEFAULT_MAX_FILE_BYTES` cap and `.max_bytes`
+override as every other file provider. `export`, unquoted, single-quoted, double-quoted, and backtick
+values are accepted. A single-quoted value is a literal: its escapes are never processed. A line whose
 first non-whitespace character is `#` is a comment; an unquoted `#` ends a value and starts an
 inline comment, while a `#` inside a quoted value stays literal. A read failure is
 `SourceError::Unavailable`; an invalid document, invalid UTF-8, an empty key, a mapping conflict,
@@ -124,10 +134,11 @@ Interpolation is on by default and uses `neotales-env`:
   keeps its last value, and fixed names are matched exactly, including on Windows, where a process
   lookup is case-insensitive. It never selects an assignment.
 - `${NAME:=text}` writes only the local scope. The process environment and the fixed set are never
-  written. The operand is stored as written: `neotales-env` does not expand a `$` inside it before
-  storage, so a later assignment sees the operand literally.
+  written. `neotales-env` 0.1.0 expands the operand once before storing it, so a later assignment sees
+  the expanded value. Use a literal default when a later assignment should read something unexpanded.
 - Accepted forms are `$NAME`, `${NAME}`, `${NAME:-text}`, `${NAME:text}`, `${NAME:=text}`, and
-  `${NAME:?text}`. An unbraced `$NAME` takes the longest run of letters, digits, and underscores,
+  `${NAME:?text}`. Variable names are ASCII identifiers of the form `[A-Za-z_][A-Za-z0-9_]*`. A
+  non-ASCII name rejects the source. An unbraced `$NAME` takes the longest run of letters, digits, and underscores,
   so `${NAME}` is required before another name character. A looked-up value is inserted as-is; a
   `$` inside it is not expanded a second time. A missing or empty name is empty; the
   default forms supply `text`, which may itself contain references that `neotales-env` expands;
@@ -143,6 +154,10 @@ Interpolation is on by default and uses `neotales-env`:
   errors are unchanged too. More than `DotenvFile::MAX_NESTING_DEPTH` references open at once
   rejects the source as invalid before expansion starts; the bound is checked iteratively on the raw
   value, so a deeply nested document cannot exhaust the stack.
+- Each expanded value is bounded by the file cap, and the expanded bytes of a whole load are
+  bounded in aggregate by the same cap. `DotenvFile` passes its `max_bytes` as both the input and
+  output caps to `ExpandOptions`, so one value cannot expand without bound and a value that
+  references earlier values repeatedly cannot grow the load past the cap.
 - A duplicate assignment sees the earlier expanded value and then replaces it. A forward reference
   reads the environment, not a later assignment.
 - Expansion runs for every assignment, selected or not. A malformed reference in an unselected
@@ -166,6 +181,18 @@ A format source reads its path again on every load, and reports that path throug
 `Source::watch_paths`. A build always performs exactly one read; the `reload` feature is what
 rebuilds the snapshot from the same sources.
 
+Every file read is a bounded regular-file read. `DEFAULT_MAX_FILE_BYTES` is 16 MiB. Every file
+provider accepts a `.max_bytes(usize)` override to change that cap. A file larger than the cap is
+`SourceError::Invalid`, never truncated. A pre-open `stat` and a post-open `fstat` both require a
+regular file, so a FIFO, device, socket, or directory is rejected without being opened and a swap
+between the checks cannot substitute another kind. The reload fingerprint uses the same bound:
+`Fingerprint::of` refuses a non-regular file or a file larger than the cap as `Fingerprint::Unreadable`
+and reads at most the cap in fixed chunks.
+
+A single leading UTF-8 byte-order mark (`\u{FEFF}`) is stripped uniformly in `read_text` across all
+text formats before the parser runs. The strip happens once, at the start of the document, so a
+second mark stays literal.
+
 #### Optional files and change watching
 
 Every file provider is required and watched by default. The two flags are independent and both
@@ -185,8 +212,8 @@ defaults preserve the prior behavior.
   A poll therefore cannot observe the file on that source's account, but a load started for any
   other reason loads every source, so a value from the file can still appear in the published
   snapshot. A change to that file does not trigger a poll while no other source reports the same
-  path; it is picked up only when a poll performs a load for another reason — a change in another
-  watched path, a watched path that cannot be fingerprinted, or a pending failure being retried —
+  path; it is picked up only when a poll performs a load for another reason, such as a change in another
+  watched path, a watched path that cannot be fingerprinted, or a pending failure being retried,
   or when `Reload::refresh` loads every source. The watched list is the union of what the sources
   report: two sources may name the same path, and it stays watched while either reports it, so a
   change to a shared path triggers a poll by itself. If no source reports a path,
@@ -198,29 +225,37 @@ path.
 
 | Feature | Dialect | Root | Duplicate names | Numbers |
 | --- | --- | --- | --- | --- |
-| `json` | RFC 8259 JSON, UTF-8 | object | later member wins | exact integer to `i128`, finite float |
-| `json5` | JSON5 1.0, UTF-8 | object | later member wins | exact integer to `i128`, finite float |
-| `jsonc` | JSON plus `//` and `/* */` comments | object | later member wins | exact integer to `i128`, finite float |
+| `json` | RFC 8259 JSON, UTF-8 | object | rejected | exact integer to `i128`, finite float |
+| `json5` | JSON5 1.0, UTF-8 | object | rejected | exact integer to `i128`, finite float |
+| `jsonc` | JSON plus `//` and `/* */` comments | object | rejected | exact integer to `i128`, finite float |
 | `toml` | TOML as implemented by `toml` 0.9 (spec 1.1.0) | table | rejected | `i64` integer, finite float |
 | `yaml` | YAML 1.2 core schema | mapping | rejected | exact integer to `i128`, finite float |
-| `ini` | the dialect below | map | later assignment wins | every value is a string |
+| `ini` | the dialect below | map | rejected | every value is a string |
 
 A document that holds a value the model cannot represent rejects the source with
 `SourceError::Unrepresentable`; it is never rounded. That covers an integer outside `i128` for
-JSON, JSON5, JSONC, and YAML, a non-finite float for those formats and TOML, and an empty or
-unrepresentable number token for any of them.
+JSON, JSON5, JSONC, and YAML, a non-finite float for those formats and TOML, an empty or
+unrepresentable number token for any of them, and a tree deeper than `MAX_DEPTH = 128`. The depth
+bound is enforced iteratively in `load_roots` for every parser, plus a lexical bracket and brace
+pre-scan in the JSON5 provider that rejects nesting past the cap before `json5::from_str` runs, so a
+deeply nested document cannot exhaust the stack in the parser.
+
+A repeated member name, key, or assignment within one map, object, or section rejects the source in
+every format. JSON, JSON5, JSONC, TOML, YAML, and INI all reject duplicates uniformly; no format
+keeps the later value.
 
 #### JSON
 
-A byte-order mark, a comment, a trailing comma, a single-quoted string, an unquoted name, a
-hexadecimal number, `Infinity`, and `NaN` are not JSON and reject the source. A quoted number
-stays a string.
+A single leading byte-order mark is stripped before parsing, so a BOM carries no meaning. A comment,
+a trailing comma, a single-quoted string, an unquoted name, a hexadecimal number, `Infinity`, and
+`NaN` are not JSON and reject the source. A quoted number stays a string.
 
 #### JSON5
 
 JSON5 1.0 accepts comments, trailing commas, single-quoted strings, unquoted member names,
 hexadecimal numbers, a unary plus, a bare leading or trailing decimal point, `Infinity`, `NaN`,
-multi-line strings, and the dialect's Unicode whitespace. That whitespace set is wider than ASCII:
+multi-line strings, and the dialect's Unicode whitespace. A single leading byte-order mark is stripped
+before the depth pre-scan, so the pre-scan sees the same text the parser sees. That whitespace set is wider than ASCII:
 U+00A0, U+2028, U+2029, and U+FEFF are whitespace too, so `{ port:\u{00A0}8080 }` is valid.
 `Infinity`, `-Infinity`, `NaN`, and a decimal literal that overflows to infinity are
 unrepresentable. Negative zero keeps its float kind.
@@ -229,8 +264,9 @@ unrepresentable. Negative zero keeps its float kind.
 
 JSONC is standard JSON plus `//` line comments and `/* */` block comments. It is not JSON5:
 trailing commas, single-quoted strings, unquoted names, hexadecimal numbers, a unary plus, a bare
-decimal point, `Infinity`, `NaN`, and JSON5 string escapes reject the source. The parser runs with
-every extension except comments disabled.
+decimal point, `Infinity`, `NaN`, and JSON5 string escapes reject the source. A single leading
+byte-order mark is stripped before parsing. The parser runs with every extension except comments
+disabled.
 
 #### TOML
 
@@ -263,9 +299,11 @@ The INI dialect is this crate's own:
 - An assignment before the first section is a root key.
 - Every other line rejects the document, including a bare word and an unterminated section header.
 
-A later assignment to the same key wins. A repeated section header continues the existing section
-and later assignments merge into it; a root scalar and a section with the same name reject the
-document. Every value stays a string, including a numeric or boolean spelling.
+A repeated key within one section, or at the root, rejects the document. Duplicate keys are
+ambiguous and are never silently kept as the later value. A repeated section header continues the
+existing section and later assignments merge into it; a root scalar and a section with the same name
+reject the document. Every value stays a string, including a numeric or boolean spelling. A single
+leading byte-order mark is stripped before parsing.
 
 ## Reload and watching (`reload`)
 
@@ -285,7 +323,9 @@ The `reload` feature is code only: it adds no dependency and starts no thread by
   path, and its source chain stays empty.
 - `Reload::refresh_if_changed` fingerprints the watched paths before the load. Fingerprints are a
   digest of file contents, not a timestamp, so a replacement that preserves size or modification
-  time is still detected. An absent path, a path that exists but cannot be read, and a readable
+  time is still detected. The fingerprint read is bounded at `DEFAULT_MAX_FILE_BYTES`: a larger or
+  non-regular file is `Fingerprint::Unreadable`, never read forever, and memory is bounded by one
+  chunk, not the file size. An absent path, a path that exists but cannot be read, and a readable
   file are three distinct observations, so deletion, unreadability, and recovery are each observed.
   Only an actual `io::ErrorKind::NotFound` is an absence. A path that exists but cannot be
   fingerprinted (a directory at the path, a permission failure, a parent that is not a directory,
@@ -310,7 +350,8 @@ The `reload` feature is code only: it adds no dependency and starts no thread by
 - Refreshes are serialized by one lock. Concurrent manual refreshes, a manual refresh racing a
   poll, and overlapping polls run one at a time. A successful refresh that produces the same value
   tree and provenance returns `Unchanged` and publishes and notifies nothing.
-- `Reload::subscribe` returns a `Subscription` with its own generation. Every subscriber observes
+- `Reload::subscribe` returns a `Subscription` with its own generation. `Subscription::recv` and
+  `Subscription::recv_timeout` take `&mut self`. Every subscriber observes
   the newest snapshot independently; notifications coalesce, so a lagging subscriber sees the
   latest change once rather than every intermediate one. A subscriber reads its generation and its
   snapshot as one atomic pair, so a publication that interleaves with the read cannot make one
@@ -328,8 +369,8 @@ The `reload` feature is code only: it adds no dependency and starts no thread by
 - Change detection covers only the paths a source reports through `Source::watch_paths`. A file
   provider with `reload_on_change(false)` contributes none for that source, so a change to its file
   does not trigger a poll while no other source reports the same path; that change is picked up by
-  a poll that performs a load for any other reason — another watched path changed, a watched path
-  cannot be fingerprinted, a failed load is being retried — or by `Reload::refresh`. An input that
+  a poll that performs a load for any other reason, such as another watched path changed, a watched path
+  cannot be fingerprinted, or a failed load is being retried, or by `Reload::refresh`. An input that
   is not one of those files (for example a credential store) is the same: it cannot trigger a
   poll, but any poll that loads reads every source, including it and one whose change watching is
   off. The watched list is the union across sources, so a path another source reports stays
@@ -397,15 +438,27 @@ path `http` then `port`, while `http.port` is one component named `http.port`. U
   returns `Result<bool, Error>` so an invalid path is an error rather than a false answer.
 - `get` fails with `Error::is_missing` for an absent path and `Error::is_type_mismatch` for a
   present value of the wrong shape.
+- `get_optional` returns `Ok(None)` for an absent path and `Ok(Some(value))` for a present value.
+  An invalid path is still an error, and a present wrong type is still a mismatch. A present
+  `Value::Null` reads through `Option<T>` as `None`.
 - `get_or` returns its default only for absence. A present wrong type is still a mismatch.
 - `load` deserializes the focused subtree.
 - `value` returns the focused node without deserializing it.
+- `keys` and `iter` walk the focused node when it is a map and yield nothing otherwise. `len`
+  returns the entry count of a map, the length of an array, and `0` for any other focused node.
+  `is_empty` reports whether that count is zero. `parent` returns the cursor one step up, or `None`
+  at the root. `root` returns a cursor over the root of the same snapshot. `focused_origin`
+  returns the provenance of the focused node itself, or `None` at the root.
+- `Value` exposes `as_map`, `as_array`, `as_str`, `as_bool`, `as_i128`, `as_i64`, `as_u64`, `as_f64`,
+  `as_datetime`, and `is_null`. The integer accessors narrow without rounding: `as_i64` and `as_u64`
+  return `None` when the held `i128` does not fit. `From<usize>` and `From<isize>` build an integer
+  value, alongside the existing integer conversions.
 - Numeric kinds are strict. A `Value::Integer` reads as an integer type, and only when the target
   holds it: `u64::MAX` reads as `u64` and not as `i64`. A `Value::Float` reads as `f64`, or as
   `f32` only when the narrowing is exact. An integer is never read as a float and a float is never
   read as an integer, even when the number has no fraction, so `1` does not satisfy an `f64` read
   and `1.0` does not satisfy an `i64` read. A string is never parsed as a number.
-- A `Value::DateTime` reads only as [`DateTime`](../src/value.rs). It is never read as a `String`
+- A `Value::DateTime` reads only as [`DateTime`](https://github.com/neotales/rs-config/blob/dev/config/src/value.rs). It is never read as a `String`
   or a map, and a string or a map is never read as a `DateTime`. The date-time is its own serde
   kind, not a one-field map, so a map that happens to contain a `text` key cannot satisfy a
   `DateTime` read. Only the `toml` feature produces this value.
@@ -421,13 +474,17 @@ path `http` then `port`, while `http.port` is one component named `http.port`. U
 
 `Config` holds an `Arc` to an immutable snapshot and an `Arc` cursor. Cloning increments two
 reference counts and copies no tree. `child` validates, extends the cursor, and shares the same
-snapshot. A build allocates one snapshot; a failed build returns no `Config`.
+snapshot. A build allocates one snapshot; a failed build returns no `Config`. `Value`,
+`SourceErrorKind`, `RefreshOutcome`, `WatchError`, and `Case` are `#[non_exhaustive]`, so downstream
+matches must keep a wildcard arm.
 
 ## Errors
 
 `Error` names a path, a source name, a fixed shape label, or a fixed reason. It never stores or
 prints a value, a secret, a connection string, a file body, a rejected delimiter, or foreign error
-text. `Error::source()` is always `None`, so no nested error can reintroduce text.
+text. `Error::source()` is always `None`, so no nested error can reintroduce text. `Error::Display`
+escapes control characters and backquotes in paths and source names, so a caller-supplied key cannot
+forge a log line or inject ANSI escapes into output.
 
 ## Test map
 
@@ -470,3 +527,8 @@ text. `Error::source()` is always `None`, so no nested error can reintroduce tex
 | Change-watch flag controls the reported path per provider | `tests/optional.rs` |
 | Optional appearance, disappearance, and parse-failure preservation | `tests/optional_reload.rs` |
 | Manual refresh loads a source whose change watch is off | `tests/optional_reload.rs`, `tests/reload.rs` |
+| Bounded regular-file reads and uniform BOM strip | `tests/hardening.rs` |
+| Depth cap, iterative drop, and finite floats | `tests/hardening.rs` |
+| Expansion caps and duplicate-key rejection | `tests/hardening.rs` |
+| Sanitized `Display` escaping | `tests/hardening.rs`, `tests/errors.rs` |
+| Core accessors and `get_optional` | `tests/hardening.rs`, `tests/typed.rs` |

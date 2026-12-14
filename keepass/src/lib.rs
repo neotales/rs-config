@@ -49,7 +49,12 @@
 //!   [`KeePassOptions::with_allowed_field`] (allowlist of exact field keys). Use
 //!   [`KeePassOptions::with_include_path`] to include only entries matching at least one group or
 //!   entry path prefix. Duplicate titles, group/entry name collisions, and included entries without
-//!   a `Title` field reject the source. The recycle bin is skipped unless
+//!   a `Title` field reject the source. Tree mode also rejects an included group name, entry title,
+//!   or emitted field key that contains the configured delimiter, and rejects an included title or
+//!   field key that contains `#` when `#<field>` emission is enabled; excluded branches are not
+//!   checked. Tune budgets with [`KeePassOptions::with_limits`] (including `.with_kdbx3(true)` to
+//!   opt in to legacy KDBX 3) and the key-file cap with
+//!   [`KeePassOptions::with_max_key_file_bytes`]. The recycle bin is skipped unless
 //!   [`KeePassOptions::with_include_recycle_bin`] is `true`.
 //! - A field value becomes [`neotales_config::Value::String`]. A field key is matched exactly and
 //!   case-sensitively against the entry's ordered field list. Presence comes from that list, not

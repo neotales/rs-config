@@ -12,23 +12,27 @@ By [x0craft](https://github.com/x0craft).
 ## Install
 
 ```sh
-cargo add neotales-config@0.0.0-alpha.3
-cargo add neotales-config-keepass@0.0.0-alpha.3
+cargo add neotales-config
+cargo add neotales-config-keepass
 ```
 
-Add `--features reload` when using `Builder::build_reloadable`. Add
-`neotales-keepass@0.0.0-alpha.6` directly only when constructing `KeePassFile`, `Mapping`,
-`KdbxReadLimits`, or a custom `CredentialFactory`.
+Add `--features reload` when using `Builder::build_reloadable`:
 
 ```sh
-cargo add neotales-config-keepass@0.0.0-alpha.3 --features reload
+cargo add neotales-config-keepass --features reload
 ```
+
+Add `neotales-keepass` directly only when constructing `KeePassFile`, `Mapping`, `KdbxReadLimits`,
+or a custom `CredentialFactory`.
 
 ## What you can do 🔐
 
 **Load a vault with one call.** `KeePassBuilderExt::with_keepass` extends
 `neotales_config::Builder` and maps groups into nested maps. Each entry's `Password` field maps to
-`<group>.<child-group>.<title>`. Entry `#<field>` keys stay disabled by default.
+`<group>.<title>`. Entry `#<field>` keys stay disabled by default. An entry without a `Password`
+field contributes no password key in tree mode rather than failing. `KeePassOptions::with_password`
+holds the password in a zeroized `SecretString` for the source and reload lifetime, so use
+`with_credentials` when the secret comes from an external store.
 
 ```rust,no_run
 use neotales_config::Builder;
@@ -44,12 +48,18 @@ assert!(!password.is_empty());
 ```
 
 **Filter paths and opt into fields.** `with_keepass_options` accepts `KeePassOptions` to include
-specific entry or group paths via `include_paths`, expose fields via `allowed_fields` or
-`include_fields`, or configure key files, `root_group`, `optional`, and `reload_on_change`.
+specific entry or group paths via `with_include_paths`, expose fields via `with_allowed_field`,
+configure key files, `with_root_group`, `with_optional`, and `with_reload_on_change`. Pass
+`with_limits` to replace the default read budgets and `with_max_key_file_bytes` to cap key-file
+reads (default 64 KiB). `KdbxReadLimits::default()` rejects KDBX 3 vaults; opt in with
+`with_kdbx3(true)`. Tree mode rejects an included group name, entry title, or emitted field key
+that contains the configured delimiter, and rejects an included title or field key that contains
+`#` when `#<field>` emission is enabled. Excluded branches are not checked.
 
 ```rust,no_run
 use neotales_config::Builder;
 use neotales_config_keepass::{KeePassBuilderExt, KeePassOptions};
+use neotales_keepass::KdbxReadLimits;
 
 let config = Builder::new()
     .with_keepass_options(
@@ -57,6 +67,8 @@ let config = Builder::new()
         KeePassOptions::password("from-the-caller")
             .with_name("vault")
             .with_key_file("secrets/local.key")
+            .with_limits(KdbxReadLimits::default().with_kdbx3(true))
+            .with_max_key_file_bytes(64 * 1024)
             .with_root_group("prod")
             .with_include_paths(["database", "shared.api_key"])
             .with_allowed_field("UserName")
@@ -70,9 +82,10 @@ let user = config.get::<String>("database.primary#UserName").unwrap();
 assert!(!user.is_empty());
 ```
 
-**Map exact entries by UUID.** Pass `Mapping` values to `KeePassOptions::mappings` or use
+**Map exact entries by UUID.** Pass `Mapping` values to `KeePassOptions::with_mappings` or use
 `KeePassFile::new` with a `CredentialFactory` when you want a strict allowlist instead of walking
-the vault tree.
+the vault tree. `KeePassFile` keeps the whole `KdbxReadLimits` value, so pass
+`KdbxReadLimits::default()` to reject KDBX 3 unless `.with_kdbx3(true)` opts in.
 
 ```rust,no_run
 use neotales_config::{Builder, SourceError};
@@ -112,9 +125,7 @@ let reload = Builder::new()
     .expect("initial load succeeds");
 
 let mut subscription = reload.subscribe();
-let watcher = reload
-    .start_watching(Duration::from_secs(1))
-    .expect("vault path is watchable");
+let watcher = reload.start_watching(Duration::from_secs(1)).expect("vault path is watchable");
 
 if let Ok(updated) = subscription.recv_timeout(Duration::from_secs(30)) {
     assert!(updated.has("database.primary").unwrap());

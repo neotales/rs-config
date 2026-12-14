@@ -33,6 +33,11 @@ The in-memory groups are the merge baseline:
 `Builder::memory` clones its value on every load, so the memory baseline includes that clone. It is
 not a parse benchmark and it is not a zero-copy merge benchmark.
 
+The suite also has a `hot-path` group that runs on the built snapshot and measures `get`, `origin`,
+`child`, and `focused_get` (a `child` followed by `get` on the focused cursor). It always runs and
+needs no file fixture. This page keeps the recorded observations from the earlier runs; the hot-path
+group has no recorded numbers here yet, and none are invented for it.
+
 ## Feature gates and dependency impact
 
 The library's feature set is unchanged. No benchmark feature was added and no default feature was
@@ -51,9 +56,9 @@ gnuplot. It does not appear in the normal dependency graph:
 
 ```console
 $ cargo tree -p neotales-config --no-default-features -e normal
-neotales-config v0.0.0-alpha.0 (/home/dev/work/rs/config/config)
-└── serde v1.0.229
-    └── serde_core v1.0.229
+neotales-config v0.1.0 (/home/dev/work/trees/config-0.1.0-docs/config)
+└── serde v1.0.230
+    └── serde_core v1.0.230
 ```
 
 `serde_json` is also a dev-dependency, used only as a generic value target for the JSON and JSON5
@@ -63,12 +68,9 @@ build.
 The benchmark sources are development tooling, so both package manifests exclude `benches/`:
 
 ```console
-$ cargo package -p neotales-config --list
-...
-tests/typed.rs
-$ cargo package -p neotales-config --allow-dirty
+$ cargo package -p neotales-config --locked --allow-dirty
 warning: ignoring benchmark `sources` as `benches/sources.rs` is not included in the published package
-    Packaged 52 files, 524.6KiB (118.8KiB compressed)
+    Packaged 56 files, 636.6KiB (141.0KiB compressed)
 ```
 
 Cargo omits a target whose source is excluded; the generated package manifest therefore has no
@@ -185,6 +187,10 @@ the timed reload closures. Only the reload groups changed in code, so those tabl
 
 ## Observed results
 
+These figures are pre-0.1.0 observations from the recorded runs. The 0.1.0 hardening (bounded reads,
+depth caps, zero-alloc read paths) changed the cost of the measured paths, so re-run the suite rather
+than carrying these numbers forward. No new numbers are added in the 0.1.0 doc pass.
+
 These are Criterion's typical estimates for the run: the slope of its per-iteration fit when it has
 one, otherwise the mean. The bracketed values are the 95% confidence interval Criterion prints for
 that same estimate, so when a slope is available they are not a confidence interval for the mean.
@@ -201,7 +207,7 @@ overhead is a meaningful fraction of such a measurement.
 | JSONC | 3.79 µs [3.77–3.80] | 5.63 µs [5.56–5.73] | 14.3 µs [14.2–14.5] | 27.7 µs [27.5–27.9] |
 | TOML | 3.83 µs [3.81–3.86] | 14.9 µs [14.7–15.2] | 24.6 µs [24.3–24.8] | 42.8 µs [41.6–43.9] |
 | YAML | 3.77 µs [3.75–3.80] | 24.8 µs [24.6–25.2] | 30.6 µs [30.3–30.9] | 46.4 µs [46.0–46.8] |
-| INI | 3.83 µs [3.77–3.93] | — | 9.61 µs [9.45–9.81] | 21.9 µs [21.5–22.3] |
+| INI | 3.83 µs [3.77–3.93] | n/a | 9.61 µs [9.45–9.81] | 21.9 µs [21.5–22.3] |
 | dotenv | 3.88 µs [3.82–3.94] | 8.51 µs [8.47–8.58] | 32.9 µs [32.2–33.8] | 51.3 µs [47.5–56.2] |
 
 ### Realistic size (96 services)
@@ -213,7 +219,7 @@ overhead is a meaningful fraction of such a measurement.
 | JSONC | 5.71 µs [5.69–5.74] | 220 µs [215–229] | 457 µs [449–465] | 1.08 ms [1.06–1.11] |
 | TOML | 5.37 µs [5.33–5.42] | 627 µs [620–635] | 840 µs [825–851] | 1.57 ms [1.51–1.60] |
 | YAML | 5.53 µs [5.50–5.56] | 892 µs [885–900] | 1.06 ms [1.05–1.07] | 1.69 ms [1.68–1.70] |
-| INI | 5.45 µs [5.41–5.50] | — | 363 µs [361–365] | 838 µs [828–848] |
+| INI | 5.45 µs [5.41–5.50] | n/a | 363 µs [361–365] | 838 µs [828–848] |
 | dotenv | 7.45 µs [7.35–7.55] | 406 µs [402–412] | 1.51 ms [1.48–1.54] | 2.10 ms [2.07–2.16] |
 
 For the realistic documents, the read of a 22–45 KiB file from tmpfs is a few microseconds;

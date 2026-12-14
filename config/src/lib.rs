@@ -14,7 +14,8 @@
 //! - **Typed reads are strict.** A missing path is not a type mismatch, and a string is never
 //!   parsed as a number. An integer is never read as a float and a float is never read as an
 //!   integer, even when the number has no fraction. [`Config::get_or`] returns its default only
-//!   for absence.
+//!   for absence. [`Config::get_optional`] returns `None` for absence, and `keys`, `iter`, `len`,
+//!   `is_empty`, `parent`, `root`, and `focused_origin` walk the focused node.
 //! - **Paths are validated.** A path is one or more non-empty components separated by the
 //!   builder's delimiter, `.` by default. An empty path, a leading or trailing delimiter, or two
 //!   adjacent delimiters is an [`Error::is_invalid_path`] error. The delimiter is one of `.`,
@@ -22,6 +23,11 @@
 //!   before a source is loaded.
 //! - **Errors never echo a value.** An error names a path, a source, and a fixed shape label. It
 //!   never carries a value, a connection string, or text from a caller-supplied deserializer.
+//!   [`std::fmt::Display`] escapes control characters and backquotes in paths and source names.
+//! - **Bounds are enforced.** A published tree is at most `MAX_DEPTH` deep and holds only finite
+//!   floats, checked iteratively in `load_roots` for every source. File reads are bounded regular
+//!   files at `DEFAULT_MAX_FILE_BYTES` (16 MiB) unless `.max_bytes(...)` changes the cap. A
+//!   repeated key in any document map, object, or INI section rejects the source.
 //! - **Provenance is per node.** [`Config::origin`] reports the source that introduced or last
 //!   replaced a node. Replacing a subtree drops the provenance below it. A type mismatch names
 //!   the source of the failing leaf, not the map that contains it.
@@ -36,7 +42,7 @@
 //! | --- | --- | --- |
 //! | `args` | `Arguments` | none |
 //! | `environment` | `Environment` | none |
-//! | `dotenv` | `DotenvFile` | `neotales-dotenv`, `neotales-env` |
+//! | `dotenv` | `DotenvFile` | `neotales-dotenv` 0.1.0, `neotales-env` 0.1.0 |
 //! | `json` | `JsonFile` | `serde_json` |
 //! | `json5` | `Json5File` | `json5` |
 //! | `jsonc` | `JsoncFile` | `jsonc-parser` |
@@ -48,19 +54,26 @@
 //! No feature is on by default. A provider value stays a string unless it is an argv boolean or a
 //! format value, and no provider writes to the process environment. A dotenv value may use
 //! `${NAME}` references; they expand in source order from earlier assignments and then the process
-//! environment, and the process environment is never written. The dedicated provider builder
-//! methods apply the builder's final delimiter as the default key separator, whatever order the
-//! registration and the delimiter were given in. File formats do not take a separator: their
-//! structure is already expressed by the document, so every key is used literally.
+//! environment, and the process environment is never written. Single-quoted dotenv values are
+//! literal, variable names are ASCII identifiers, and `${NAME:=text}` expands its operand once
+//! before storing it. Each expanded value and the aggregate expanded bytes of a load are capped at
+//! `max_bytes`. The dedicated provider builder methods apply the builder's final delimiter as the
+//! default key separator, whatever order the registration and the delimiter were given in. File
+//! formats do not take a separator: their structure is already expressed by the document, so every
+//! key is used literally. A single leading UTF-8 BOM (`\u{FEFF}`) is stripped uniformly across all
+//! text formats before parsing.
 //!
 //! A file source reads its path again on every load. Every file provider is required and watched
-//! by default. `optional(true)` on the provider changes only the first: an actual not-found when
+//! by default. Reads are bounded at `DEFAULT_MAX_FILE_BYTES` (16 MiB) unless `.max_bytes(...)`
+//! changes the cap: a larger file rejects the source instead of being read unbounded, and only
+//! regular files are read (pre-open `stat` and post-open `fstat` must both report a regular file).
+//! `optional(true)` on the provider changes only the first: an actual not-found when
 //! the path is opened becomes an empty source, while a directory, a permission failure, a
 //! non-UTF-8 document, and a parse failure still fail the source. `reload_on_change(false)`
 //! changes only the second, and only for that source: the path is not reported to the polling
 //! watcher on its account, so a manual `Reload::refresh` still loads the source. A poll that
-//! performs a load for another reason — a change in another watched path, a watched path that
-//! cannot be fingerprinted, or a pending failure being retried — also loads every source, and a
+//! performs a load for another reason, such as a change in another watched path, a watched path that
+//! cannot be fingerprinted, or a pending failure being retried, also loads every source, and a
 //! path another source reports stays watched. The two flags are independent, and both defaults
 //! keep the pre-existing behavior.
 //!
