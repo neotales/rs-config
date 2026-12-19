@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 version. The `neotales-config-keepass` manifest pins `neotales-config` to the same version it ships
 with.
 
+## [0.1.1] - 2026-12-19
+
+Both crates bumped to `0.1.1` (`neotales-config-keepass` pins `neotales-config = "=0.1.1"`).
+
+### `neotales-config`
+
+#### Changed
+
+- Upgraded optional `toml` dependency to `"1"` (`1.2.3+spec-1.1.0`) and YAML dependencies
+  `saphyr` / `saphyr-parser` to `"0.4"` (`0.4.1`) using semver ranges instead of patch-locked
+  `0.0.x`.
+
 ## [0.1.0] - 2026-12-13
 
 Both crates graduate to `0.1.0`. `neotales-config-keepass` pins `neotales-config = "=0.1.0"`. The

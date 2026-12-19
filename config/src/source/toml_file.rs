@@ -17,7 +17,7 @@ use super::{Source, file::read_text};
 
 /// A TOML document read as one configuration source.
 ///
-/// The dialect is TOML as implemented by the `toml` crate 0.9 (spec 1.1.0), in UTF-8. A key is
+/// The dialect is TOML as implemented by the `toml` crate 1.x (spec 1.1.0), in UTF-8. A key is
 /// used literally for its table; the source never splits a dotted key further, because TOML has
 /// already done that. The file is read again on every [`Source::load`]; there is no watcher and no
 /// cached document.

@@ -228,7 +228,7 @@ path.
 | `json` | RFC 8259 JSON, UTF-8 | object | rejected | exact integer to `i128`, finite float |
 | `json5` | JSON5 1.0, UTF-8 | object | rejected | exact integer to `i128`, finite float |
 | `jsonc` | JSON plus `//` and `/* */` comments | object | rejected | exact integer to `i128`, finite float |
-| `toml` | TOML as implemented by `toml` 0.9 (spec 1.1.0) | table | rejected | `i64` integer, finite float |
+| `toml` | TOML as implemented by `toml` 1.x (spec 1.1.0) | table | rejected | `i64` integer, finite float |
 | `yaml` | YAML 1.2 core schema | mapping | rejected | exact integer to `i128`, finite float |
 | `ini` | the dialect below | map | rejected | every value is a string |
 
