@@ -15,3 +15,7 @@ updates:
       interval: "weekly"
       day: "monday"
       timezone: "UTC"
+    groups:
+      codeql-action:
+        patterns:
+          - "github/codeql-action*"
