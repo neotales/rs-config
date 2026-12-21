@@ -1,0 +1,11 @@
+name: "rs-config CodeQL configuration"
+
+# Exclude test suites and benchmark harnesses from CodeQL scanning so production
+# source stays cleanly signal-rich without flagging intentional KDBX test
+# fixtures or Debug-redaction tests. Production `src/` remains fully analyzed
+# with `security-extended` and `security-and-quality` configured in
+# `.github/workflows/codeql.yml`.
+paths-ignore:
+  - "**/tests/**"
+  - "tests/**"
+  - "**/benches/**"
