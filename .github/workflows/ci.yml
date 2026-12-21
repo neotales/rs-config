@@ -43,6 +43,16 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: ci
+          use-cache: "false"
+
+      - uses: ./.github/actions/install-mbx
+
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          github-token: ""
+          cache-key-suffix: ci
+          save-on-pull-request: "false"
+          save-on-workflow-dispatch: "false"
 
       # `cargo fmt` takes `--all`, which is the workspace spelling; it has no
       # `--workspace` flag.
@@ -50,33 +60,33 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy (no default features)
-        run: cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
+        run: mbx clippy --locked --workspace --all-targets --no-default-features -- -D warnings
 
       - name: Clippy (all features)
-        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+        run: mbx clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       # The core has no default feature, and the vault provider's `reload`
       # feature is opt-in. These legs build and test exactly that graph, so a
       # provider cannot quietly become part of the default build.
       - name: Test (no default features)
-        run: cargo test --locked --workspace --all-targets --no-default-features
+        run: mbx test --locked --workspace --all-targets --no-default-features
 
       - name: Test (all features)
-        run: cargo test --locked --workspace --all-targets --all-features
+        run: mbx test --locked --workspace --all-targets --all-features
 
       # `--all-targets` skips doctests, so they are a step of their own. Every
       # job that runs tests runs them, because a doctest that no longer compiles
       # is a broken crate on crates.io.
       - name: Doctests (no default features)
-        run: cargo test --locked --workspace --doc --no-default-features
+        run: mbx test --locked --workspace --doc --no-default-features
 
       - name: Doctests (all features)
-        run: cargo test --locked --workspace --doc --all-features
+        run: mbx test --locked --workspace --doc --all-features
 
       - name: Documentation
         env:
           RUSTDOCFLAGS: "-D warnings"
-        run: cargo doc --locked --workspace --all-features --no-deps
+        run: mbx doc --locked --workspace --all-features --no-deps
 
   core-graph:
     name: core has no vault dependency
@@ -90,6 +100,16 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: core-graph
+          use-cache: "false"
+
+      - uses: ./.github/actions/install-mbx
+
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          github-token: ""
+          cache-key-suffix: core-graph
+          save-on-pull-request: "false"
+          save-on-workflow-dispatch: "false"
 
       # `neotales-config` is the core. It must not compile a KeePass codec or
       # any cryptography for a caller that never registers the vault provider.
@@ -114,6 +134,16 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: release-gate
+          use-cache: "false"
+
+      - uses: ./.github/actions/install-mbx
+
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          github-token: ""
+          cache-key-suffix: release-gate
+          save-on-pull-request: "false"
+          save-on-workflow-dispatch: "false"
 
       - uses: ./.github/actions/setup-vjs
 
@@ -151,6 +181,16 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           cache-key: msrv
+          use-cache: "false"
+
+      - uses: ./.github/actions/install-mbx
+
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          github-token: ""
+          cache-key-suffix: msrv
+          save-on-pull-request: "false"
+          save-on-workflow-dispatch: "false"
 
       - uses: ./.github/actions/setup-vjs
 
@@ -160,10 +200,10 @@ jobs:
         run: vjs .github/scripts/check-msrv.vts
 
       - name: Test on the minimum supported Rust version
-        run: cargo test --locked --workspace --all-targets --all-features
+        run: mbx test --locked --workspace --all-targets --all-features
 
       # The same split as the matrix job: `--all-targets` does not include
       # doctests, and a doctest that uses a newer API breaks the declared
       # minimum just as a unit test does.
       - name: Doctests on the minimum supported Rust version
-        run: cargo test --locked --workspace --doc --all-features
+        run: mbx test --locked --workspace --doc --all-features
