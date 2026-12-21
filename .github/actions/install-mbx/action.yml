@@ -56,7 +56,8 @@ runs:
           tar -xzf "${archive}" -C "${bin_dir}" mbx
           chmod +x "${bin_dir}/mbx"
         else
-          unzip -q -o "${archive}" mbx.exe -d "${bin_dir}"
+          ARCHIVE="${archive}" BIN_DIR="${bin_dir}" pwsh -NoProfile -Command 'Expand-Archive -LiteralPath $env:ARCHIVE -DestinationPath $env:BIN_DIR -Force'
+          test -f "${bin_dir}/mbx.exe"
         fi
         rm -f "${archive}"
 
