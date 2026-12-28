@@ -557,9 +557,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-dotenv"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eae71c1583f89d275bb5ef93d0748c232826395e1254d66c640eec976fe01224"
+checksum = "88fb4df2431065a259ade7a9e124427c70bc65e4ec51ecf6e98c396c62f81cb0"
 dependencies = [
  "hashbrown",
 ]
