@@ -566,9 +566,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-env"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7e624ef6a2101138294ba0bedd5acb2fb49a652c82254da85f05caa05b06d77"
+checksum = "1ab0c9b8f4ce353aec568e8b9b00dc3ba492ca1a8bd5bb996e78f5d914ec3791"
 
 [[package]]
 name = "neotales-keepass"
